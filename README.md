@@ -9,6 +9,8 @@ Un panel privado para vendedores de Mercado Libre. El portal se ocupa de lo com�
 
 Cada sección es un **bloque**: una carpeta con un `bloque.mjs` dentro de un repo de GitHub (los oficiales están en [`bloques/`](bloques/)). El portal baja el repo en una **versión fija** (un tag), lo guarda al lado de la base y muestra cada bloque en la barra lateral. Los bloques se agregan, cambian de versión o se quitan desde **Ajustes → Bloques**, sin tocar el código del portal.
 
+Tareas y avances: [proyecto Panel Mercado Libre](https://github.com/users/reyalejandro/projects/3).
+
 Node 24, **sin dependencias** (`node:http`, `node:sqlite`, `node:crypto`, `node:tls`). Funciona igual en una PC y en un servidor.
 
 | Bloque | Qué hace |
