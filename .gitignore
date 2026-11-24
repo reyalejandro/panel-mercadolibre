@@ -1,0 +1,7 @@
+# Datos locales: base, bloques bajados y variables privadas nunca van al repo.
+*.db
+*.db-*
+bloques-bajados/
+.env
+.env.*
+node_modules/

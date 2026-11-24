@@ -1,0 +1,783 @@
+// node --test — Mercado Libre y GitHub falsos en localhost; nada sale de la PC.
+// Carga los bloques desde sus carpetas de este repo (bloques/…).
+import { once } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { createServer as createTcp, connect as tcpConnect } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { fileURLToPath } from 'node:url'
+import { portal, smtpSend } from './portal.mjs'
+import { findPrice, campaignTag, STEP } from './bloques/precios/bloque.mjs'
+
+const localBlocks = ['stock', 'precios', 'etiquetas'].map(name => ({ dir: fileURLToPath(new URL(`./bloques/${name}/`, import.meta.url)) }))
+
+// Cargos de prueba con tramos como los de Mercado Libre: cargo fijo por debajo de $15.000 y envío más caro desde $33.000.
+const fakePercent = { gold_special: 0.14, gold_pro: 0.3 }
+const fakeFee = (p, t) => Math.round(p * fakePercent[t] * 100) / 100 + (p < 15000 ? 1000 : 0)
+const fakeShipping = p => p >= 33000 ? 6000 : 3000
+// PDF válido mínimo: una página de 283 × 425 puntos por envío, con su número y un recuadro.
+export function fakeLabelsPdf(ids) {
+  const objects = ['<< /Type /Catalog /Pages 2 0 R >>', '', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+  const kids = []
+  for (const id of ids) {
+    const text = `BT /F1 22 Tf 40 360 Td (Envio ${id}) Tj ET 20 20 243 385 re S 40 60 200 60 re f`
+    objects.push(`<< /Length ${text.length} >>\nstream\n${text}\nendstream`)
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 283 425] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.length} 0 R >>`)
+    kids.push(`${objects.length} 0 R`)
+  }
+  objects[1] = `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${kids.length} >>`
+  let out = '%PDF-1.4\n'
+  const offsets = objects.map((o, i) => { const at = out.length; out += `${i + 1} 0 obj\n${o}\nendobj\n`; return at })
+  const xref = out.length
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('')}`
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Buffer.from(out, 'latin1')
+}
+const listen = async server => { server.listen(0, '127.0.0.1'); await once(server, 'listening'); return server.address().port }
+
+function fakeMercadoLibre() {
+  const items = {
+    MLA1: { id: 'MLA1', seller_id: 7, user_product_id: 'U1', available_quantity: 99, title: 'Pañal Pack x1', listing_type_id: 'gold_special', secure_thumbnail: 'https://foto.example/1.jpg' },
+    MLA4: { id: 'MLA4', seller_id: 7, user_product_id: 'U1', available_quantity: 99, title: 'Pañal Pack x1 cuotas', listing_type_id: 'gold_pro' },
+    MLA2: { id: 'MLA2', seller_id: 7, user_product_id: 'U2', available_quantity: 99, title: 'Pack x2' },
+    MLA3: { id: 'MLA3', seller_id: 7, user_product_id: 'U3', available_quantity: 99, title: 'Pack x4' },
+    MLA9: { id: 'MLA9', seller_id: 8, available_quantity: 1, title: 'De otra cuenta' },
+    MLA5: { id: 'MLA5', seller_id: 7, user_product_id: 'U5', available_quantity: 99, title: 'Importado x2' },
+  }
+  const sellable = { status: 'active', currency_id: 'ARS', buying_mode: 'buy_it_now', category_id: 'MLA1234', condition: 'new', channels: ['marketplace'],
+    shipping: { mode: 'me2', logistic_type: 'drop_off', free_shipping: true }, tags: ['good_quality_thumbnail'] }
+  Object.assign(items.MLA1, sellable, { price: 18000 })
+  Object.assign(items.MLA4, sellable, { price: 22000 })
+  const state = { items, orders: {}, shipments: {}, puts: [], refreshes: 0, refresh: 'r1', search: [], versions: {},
+    prices: { MLA1: 18000, MLA4: 22000 }, promotions: {}, automated: {}, pricePuts: [], billing: [] }
+  state.server = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://x')
+    let body = ''
+    for await (const c of req) body += c
+    const json = (v, status = 200, extra = {}) => res.writeHead(status, { 'Content-Type': 'application/json', ...extra }).end(JSON.stringify(v))
+    if (url.pathname === '/oauth/token') {
+      const f = new URLSearchParams(body)
+      if (f.get('client_secret') !== 'secreto') return json({ error: 'invalid_client' }, 400)
+      if (f.get('grant_type') === 'refresh_token') {
+        if (f.get('refresh_token') !== state.refresh) return json({ error: 'invalid_grant' }, 400)
+        state.refreshes++
+      } else assert.ok(f.get('code_verifier'))
+      state.refresh = 'r' + (state.refreshes + 1)
+      return json({ access_token: 'a' + state.refreshes, refresh_token: state.refresh, user_id: 7, expires_in: 21600 })
+    }
+    if (req.headers.authorization !== 'Bearer a' + state.refreshes) return json({}, 401)
+    if (state.busy > 0) { state.busy--; return json({ error: 'too_many_requests' }, 429) }
+    if (url.pathname === '/users/me') return json({ id: 7, nickname: 'MASTERPET' })
+    if (url.pathname === '/users/7/items/search') {
+      assert.equal(url.searchParams.get('search_type'), 'scan')
+      return json(url.searchParams.get('scroll_id') ? { results: [] }
+        : { results: Object.values(items).filter(i => i.seller_id === 7).map(i => i.id), scroll_id: 'S1' })
+    }
+    // Como Mercado Libre desde 10/2026: /items?ids= dado de baja; /items/bulk responde con status_code.
+    if (url.pathname === '/items') return json({ error: 'ResourceDeprecated' }, 403)
+    if (url.pathname === '/items/bulk' && req.method === 'GET') {
+      return json(url.searchParams.get('ids').split(',').map(id => items[id] ? { id, status_code: 200, body: items[id] } : { id, status_code: 404 }))
+    }
+    const item = /^\/items\/(\w+)$/.exec(url.pathname)?.[1]
+    if (item && req.method === 'GET') return items[item] ? json(items[item]) : json({}, 404)
+    if (item && req.method === 'PUT' && 'price' in JSON.parse(body)) {
+      state.prices[item] = JSON.parse(body).price
+      state.pricePuts.push([item, state.prices[item]])
+      return json(items[item])
+    }
+    if (item && req.method === 'PUT') {
+      const { available_quantity } = JSON.parse(body)
+      state.puts.push([item, available_quantity])
+      // Como Mercado Libre: el stock del User Product se replica a sus avisos.
+      for (const other of Object.values(items)) {
+        if (other === items[item] || (other.user_product_id && other.user_product_id === items[item].user_product_id)) other.available_quantity = available_quantity
+      }
+      return json(items[item])
+    }
+    // Stock por ubicación del User Product, con versión como Mercado Libre.
+    const up = /^\/user-products\/(\w+)\/stock(\/type\/selling_address)?$/.exec(url.pathname)
+    if (up) {
+      const members = Object.values(items).filter(i => i.user_product_id === up[1])
+      const version = String(state.versions[up[1]] ?? 1)
+      if (req.method === 'GET') return json({ locations: [{ type: 'selling_address', quantity: members[0].available_quantity }] }, 200, { 'x-version': version })
+      if (req.headers['x-version'] !== version) return json({}, 409)
+      const { quantity } = JSON.parse(body)
+      state.puts.push([up[1], quantity])
+      state.versions[up[1]] = Number(version) + 1
+      for (const m of members) m.available_quantity = quantity
+      return res.writeHead(204).end()
+    }
+    const priced = /^\/items\/(\w+)\/prices$/.exec(url.pathname)?.[1]
+    if (priced) return json({ id: priced, prices: [{ type: 'standard', amount: state.prices[priced], currency_id: 'ARS' },
+      ...(state.promotions[priced] ? [{ type: 'promotion', amount: state.promotions[priced] }] : [])] })
+    const automation = /^\/pricing-automation\/items\/(\w+)\/automation$/.exec(url.pathname)?.[1]
+    if (automation) return state.automated[automation] ? json({ status: 'ACTIVE' }) : json({ error: 'automation_not_found', status: 404 }, 404)
+    if (url.pathname === '/special_installments/campaigns') return json([{ channel: 'marketplace', available_campaigns: ['gold_special', 'gold_pro']
+      .map(t => ({ listing_type_id: t, available_campaigns: [{ campaign_id: 'no-campaign' }] })) }])
+    if (url.pathname === '/users/7/shipping_options/free') return json({ coverage: { all_country: { currency_id: 'ARS', billable_weight: 500,
+      list_cost: fakeShipping(Number(url.searchParams.get('item_price'))) } } })
+    if (url.pathname === '/sites/MLA/listing_prices') {
+      const p = Number(url.searchParams.get('price')), t = url.searchParams.get('listing_type_id')
+      return json([{ listing_type_id: t, currency_id: 'ARS', listing_fee_amount: 0, sale_fee_amount: fakeFee(p, t),
+        sale_fee_details: { percentage_fee: fakePercent[t] * 100, fixed_fee: p < 15000 ? 1000 : 0 } }])
+    }
+    if (url.pathname === '/billing/integration/group/ML/order/details') return json({ results: state.billing })
+    const order = /^\/orders\/(\d+)$/.exec(url.pathname)?.[1]
+    if (order) return state.orders[order] ? json(state.orders[order]) : json({}, 404)
+    if (url.pathname === '/orders/search') return json({ results: state.search.map(id => state.orders[id]), paging: { total: state.search.length } })
+    const shipment = /^\/shipments\/(\d+)$/.exec(url.pathname)?.[1]
+    if (shipment) return json({ id: Number(shipment), sender_id: 7, mode: 'me2', logistic_type: 'drop_off', status: state.shipments[shipment] ?? 'ready_to_ship',
+      substatus: state.substatus?.[shipment] ?? 'ready_to_print', logistic: { type: state.logistic?.[shipment] ?? 'drop_off' },
+      destination: { shipping_address: { city: { name: state.city?.[shipment] ?? 'Lanús' }, state: { name: 'Buenos Aires' } } } })
+    const costs = /^\/shipments\/(\d+)\/costs$/.exec(url.pathname)?.[1]
+    if (costs) return state.costs?.[costs] ? json(state.costs[costs]) : json({}, 404)
+    if (url.pathname === '/post-purchase/v1/claims/search') return json({ data: state.claims?.[url.searchParams.get('order_id')] ?? [] })
+    const claim = /^\/post-purchase\/v2\/claims\/(\d+)\/returns$/.exec(url.pathname)?.[1]
+    if (claim) return state.returns?.[claim] ? json(state.returns[claim]) : json({}, 404)
+    // Etiquetas oficiales: un PDF con una página de 10 × 15 cm por envío, como Mercado Libre.
+    if (url.pathname === '/shipment_labels') {
+      const ids = url.searchParams.get('shipment_ids').split(',')
+      ;(state.labelCalls ??= []).push(ids.join(','))
+      return res.writeHead(200, { 'Content-Type': 'application/pdf' }).end(fakeLabelsPdf(ids))
+    }
+    json({}, 404)
+  })
+  return state
+}
+
+test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y reinicio', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stock-'))
+  const ml = fakeMercadoLibre()
+  const mlPort = await listen(ml.server)
+  let clock = Date.parse('2026-11-23T15:00:00Z')
+  const mails = []
+  let mailDown = false
+  const logs = []
+  const config = {
+    database: join(dir, 'stock.db'), publicUrl: 'http://127.0.0.1:1', appId: '555', clientSecret: 'secreto',
+    callbackKey: 'c'.repeat(64), panelPassword: 'contraseña-de-prueba', secretKey: 'd'.repeat(64), editorKey: 'e'.repeat(64),
+    api: `http://127.0.0.1:${mlPort}`, auth: 'https://auth.example.invalid', now: () => clock,
+    smtp: { host: 'smtp.example.invalid', user: 'u', pass: 'p', from: 'stock@example.com' },
+    sendMail: async (smtp, to, subject) => { if (mailDown) throw new Error('caído'); assert.equal(smtp.helo, new URL(base).hostname); mails.push([to, subject]) }, log: line => logs.push(line), spacing: 0, blocks: localBlocks, restart: () => {},
+  }
+  let service, base
+  const open = async () => {
+    // El origen público del panel tiene que coincidir con el de los formularios: se reserva el puerto antes.
+    const probe = createServer()
+    const port = await listen(probe)
+    await new Promise(ok => probe.close(ok))
+    base = `http://127.0.0.1:${port}`
+    config.publicUrl = base
+    service = await portal(config)
+    await new Promise(ok => service.server.listen(port, '127.0.0.1', ok))
+  }
+  const authz = 'Basic ' + Buffer.from('x:contraseña-de-prueba').toString('base64')
+  const panel = (path, fields) => fetch(base + path, fields ? {
+    method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
+    headers: { Authorization: authz, Origin: base, 'Content-Type': 'application/x-www-form-urlencoded' },
+  } : { headers: { Authorization: authz }, redirect: 'manual' })
+  const hook = (payload, key = config.callbackKey) => fetch(`${base}/webhooks/mercadolibre/${key}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+  const sale = id => ({ topic: 'orders_v2', application_id: 555, user_id: 7, resource: '/orders/' + id })
+  const quantities = () => Object.fromEntries(['MLA1', 'MLA4', 'MLA2', 'MLA3'].map(id => [id, ml.items[id].available_quantity]))
+  try {
+    await open()
+    assert.equal((await fetch(base + '/panel')).status, 401)
+    assert.equal((await hook(sale(1), 'e'.repeat(64))).status, 404)
+
+    // Conectar la cuenta: el retorno vuelve al panel con su state.
+    const go = new URL((await panel('/panel/conectar')).headers.get('location'))
+    assert.equal(go.searchParams.get('redirect_uri'), base + '/panel/oauth')
+    assert.equal(go.searchParams.get('code_challenge_method'), 'S256')
+    assert.match((await panel(`/panel/oauth?code=abc&state=otro`)).headers.get('location'), /error=/)
+    assert.equal((await panel(`/panel/oauth?code=abc&state=${go.searchParams.get('state')}`)).status, 303)
+    const home = await panel('/panel/stock')
+    // Con «no-referrer» el navegador manda Origin: null en los formularios y el panel los rechazaba.
+    assert.equal(home.headers.get('referrer-policy'), 'same-origin')
+    assert.match(await home.text(), /MASTERPET/)
+
+    // Buscador: sin tildes ni mayúsculas, con foto, tipo y opciones de compra; sólo publicaciones de la cuenta.
+    const found = await (await panel('/panel/stock?cuenta=7&q=PANAL pack')).text()
+    assert.match(found, /foto\.example\/1\.jpg/)
+    // Las opciones de compra no se listan: comparten stock con la publicación principal.
+    assert.match(found, /\+1 opción\(es\) de compra/)
+    assert.doesNotMatch(found, /MLA4/)
+    assert.doesNotMatch(found, /Pack x2/)
+    const add = (...pairs) => panel('/panel/stock/familia/agregar', [['cuenta', '7'], ...pairs])
+    const pick = (item, factor) => [['sel', item + ':'], [`f:${item}:`, String(factor)]]
+    const failed = async response => decodeURIComponent((await response).headers.get('location') ?? '')
+    assert.match(await failed(add(['familia', 'nueva'], ['nombre', 'Max 10 kg'], ...pick('MLA1', 1), ...pick('MLA4', 2))), /mismo|factor ×1/)
+    assert.match(await failed(add(['familia', 'nueva'], ['nombre', 'Max 10 kg'], ...pick('MLA9', 1))), /error=MLA9 no está/)
+    // Familia con un padre y su opción de compra (mismo producto), un hijo ×2 y un hijo ×4.
+    const created = await add(['familia', 'nueva'], ['nombre', 'Max 10 kg'], ...pick('MLA1', 1), ...pick('MLA4', 1), ...pick('MLA2', 2), ...pick('MLA3', 4))
+    assert.match(decodeURIComponent(created.headers.get('location')), /ok=4 publicación/)
+    assert.equal((await fetch(base + '/panel/stock/resumen', { method: 'POST', headers: { Authorization: authz },
+      body: new URLSearchParams({ cuenta: '7', disp_1: '5' }) })).status, 403)
+    await service.idle()
+    assert.deepEqual(ml.puts, [], 'sin stock cargado no se escribe nada')
+    assert.match(decodeURIComponent((await panel('/panel/stock/resumen', { cuenta: '7', disp_1: '13' })).headers.get('location')), /ok=Guardado: 1/)
+    assert.match(decodeURIComponent((await panel('/panel/stock/resumen', { cuenta: '7', disp_1: '13' })).headers.get('location')), /No había cambios/)
+    // Guardar sin cambios no deja una copia automática.
+    assert.doesNotMatch(await (await panel('/panel/stock')).text(), /antes de cambiar cantidades<\/td>[\s\S]*antes de cambiar cantidades<\/td>/)
+    await service.idle()
+    assert.deepEqual(quantities(), { MLA1: 13, MLA4: 13, MLA2: 6, MLA3: 3 })
+    assert.deepEqual(ml.puts.filter(([id]) => id === 'U1'), [['U1', 13]], 'el mismo producto se escribe una sola vez')
+    assert.ok(!ml.puts.some(([id]) => id.startsWith('MLA')), 'con User Product se escribe por ubicación, no el aviso')
+
+    // Venta de un ×2: baja 2 unidades; el duplicado no vuelve a descontar.
+    clock += 60000
+    ml.orders[100] = { id: 100, status: 'paid', seller: { id: 7 }, date_closed: new Date(clock).toISOString(), tags: [],
+      shipping: { id: 900 }, order_items: [{ item: { id: 'MLA2', variation_id: null }, quantity: 1 }] }
+    assert.equal((await hook(sale(100))).status, 200)
+    await service.idle()
+    assert.equal((await hook(sale(100))).status, 200)
+    await service.idle()
+    assert.deepEqual(quantities(), { MLA1: 11, MLA4: 11, MLA2: 5, MLA3: 2 })
+    assert.ok(logs.some(l => /venta 100 .* −2 u · stock 13 → 11/.test(l)))
+
+    // Si el correo falla, el stock sigue y el aviso se reintenta después.
+    mailDown = true
+    await panel('/panel/ajustes', { correo: 'dueno@example.com' }); await panel('/panel/stock/intervalo', { intervalo: 0 })
+    await panel('/panel/stock/resumen', { cuenta: '7', aviso_1: '11' })
+    await service.idle()
+    assert.ok(logs.some(l => /correo no enviado/.test(l)))
+    mailDown = false
+    // Después de un fallo espera 15 minutos antes de volver a intentar (una contraseña mala no se prueba cada minuto).
+    await panel('/panel/stock/resumen', { cuenta: '7', aviso_1: '0' })
+    await panel('/panel/stock/resumen', { cuenta: '7', aviso_1: '11' })
+    await service.idle()
+    assert.deepEqual(mails, [])
+    clock += 16 * 60000
+    await panel('/panel/stock/resumen', { cuenta: '7', aviso_1: '0' })
+    // Aviso por correo una sola vez al cruzar el umbral.
+    await panel('/panel/ajustes', { correo: 'dueno@example.com' }); await panel('/panel/stock/intervalo', { intervalo: 0 })
+    await panel('/panel/stock/resumen', { cuenta: '7', aviso_1: '11' })
+    await service.idle()
+    await service.blocks.get('stock').syncGroup(1)
+    assert.deepEqual(mails, [['dueno@example.com', 'Stock bajo: Max 10 kg']])
+
+    // Ventas que no cuentan: anterior a la carga, con riesgo de fraude o sin pagar.
+    ml.orders[101] = { ...ml.orders[100], id: 101, date_closed: '2026-11-23T14:00:00Z' }
+    ml.orders[102] = { ...ml.orders[100], id: 102, tags: ['fraud_risk_detected'] }
+    ml.orders[103] = { ...ml.orders[100], id: 103, status: 'payment_required' }
+    for (const id of [101, 102, 103]) await hook(sale(id))
+    await service.idle()
+    assert.equal(ml.items.MLA1.available_quantity, 11)
+
+    // Cancelada antes de despachar: vuelve al stock. Cancelada ya despachada: espera la carga manual.
+    ml.orders[100].status = 'cancelled'
+    await hook(sale(100)); await service.idle()
+    assert.deepEqual(quantities(), { MLA1: 13, MLA4: 13, MLA2: 6, MLA3: 3 })
+    ml.orders[104] = { ...ml.orders[100], id: 104, status: 'paid', shipping: { id: 904 },
+      order_items: [{ item: { id: 'MLA3' }, quantity: 1 }] }
+    await hook(sale(104)); await service.idle()
+    assert.equal(ml.items.MLA1.available_quantity, 9)
+    ml.orders[104].status = 'cancelled'; ml.shipments[904] = 'delivered'
+    await hook(sale(104)); await service.idle()
+    assert.equal(ml.items.MLA1.available_quantity, 9)
+
+    // Quitar un aviso del grupo no impide devolver una venta cancelada antes de despachar.
+    ml.orders[106] = { ...ml.orders[104], id: 106, status: 'paid', shipping: { id: 906 }, order_items: [{ item: { id: 'MLA4' }, quantity: 1 }] }
+    await hook(sale(106)); await service.idle()
+    assert.equal(ml.items.MLA1.available_quantity, 8)
+    await panel('/panel/stock/aviso/quitar', { cuenta: '7', aviso: 'MLA4', variante: '' })
+    ml.orders[106].status = 'cancelled'
+    await hook(sale(106)); await service.idle()
+    assert.equal(ml.items.MLA1.available_quantity, 9)
+    await add(['familia', '1'], ['grupo', '1'], ...pick('MLA4', 1))
+    await service.idle()
+
+    // Un cambio manual en Mercado Libre se corrige en la ronda; el token se renueva una sola vez.
+    ml.items.MLA3.available_quantity = 50
+    clock += 7 * 3600000
+    ml.orders[105] = { ...ml.orders[104], id: 105, status: 'paid', date_closed: new Date(clock).toISOString(), shipping: {} ,
+      order_items: [{ item: { id: 'MLA1' }, quantity: 3 }] }
+    ml.search = [105, 100]
+    await service.blocks.get('stock').round()
+    assert.equal(ml.refreshes, 1)
+    assert.deepEqual(quantities(), { MLA1: 6, MLA4: 6, MLA2: 3, MLA3: 1 })
+
+    // El editor de la PC recibe el token vigente con su clave; no hay segunda renovación.
+    const borrow = (key, cuenta = '7') => fetch(`${base}/editor/token?cuenta=${cuenta}`, { headers: { Authorization: 'Bearer ' + key } })
+    assert.equal((await borrow('f'.repeat(64))).status, 401)
+    assert.equal((await borrow('e'.repeat(64), '8')).status, 404)
+    const lent = await (await borrow('e'.repeat(64))).json()
+    assert.deepEqual([lent.access_token, lent.user_id, lent.expires_in > 3600], ['a1', '7', true])
+    assert.equal(ml.refreshes, 1)
+
+    // Un 429 de Mercado Libre se reintenta en vez de cortar la ronda.
+    ml.busy = 2
+    await service.blocks.get('stock').syncGroup(1)
+    assert.equal(ml.busy, 0)
+
+    // Devoluciones: una venta cancelada después de despachar queda «en camino» y suma cuando llega al depósito.
+    // Sin reclamo, cuando el envío figura devuelto; con reclamo parcial, sólo lo devuelto.
+    const stockOf = () => ml.items.MLA1.available_quantity
+    const start = stockOf()
+    ml.orders[110] = { ...ml.orders[100], id: 110, status: 'paid', shipping: { id: 910 }, date_closed: new Date(clock).toISOString(), order_items: [{ item: { id: 'MLA3' }, quantity: 1 }] }
+    ml.orders[111] = { ...ml.orders[100], id: 111, status: 'paid', shipping: { id: 911 }, date_closed: new Date(clock).toISOString(), order_items: [{ item: { id: 'MLA1' }, quantity: 2 }] }
+    await hook(sale(110)); await hook(sale(111)); await service.idle()
+    assert.equal(stockOf(), start - 6)
+    ml.orders[110].status = ml.orders[111].status = 'cancelled'
+    ml.shipments[910] = ml.shipments[911] = 'shipped'
+    await hook(sale(110)); await hook(sale(111)); await service.idle()
+    assert.equal(stockOf(), start - 6, 'todavía no llegó')
+    assert.match(await (await panel('/panel/stock')).text(), /Devoluciones en camino[\s\S]*111/)
+    ml.shipments[910] = 'not_delivered'; ml.substatus = { ...ml.substatus, 910: 'returned' }
+    ml.claims = { 111: [{ id: 77 }] }
+    ml.returns = { 77: { subtype: 'return_partial', orders: [{ item_id: 'MLA1', return_quantity: 1 }], shipments: [{ destination: { name: 'seller_address' }, status: 'delivered' }] } }
+    await service.blocks.get('stock').round()
+    assert.equal(stockOf(), start - 1, 'vuelven los 4 del ×4 y 1 de los 2')
+    assert.ok(logs.some(l => /venta 111 · devolución recibida · .* \+1 u/.test(l)))
+    assert.match(await failed(panel('/panel/stock/devolucion', { cuenta: '7', venta: '111' })), /error=Esa devolución ya se sumó/)
+
+    // Importar el archivo del editor: todo o nada, y los avisos quedan con stock ÷ factor.
+    const report = { consultado: Math.floor(clock / 1000) - 60, grupos: [{ grupo: 'Importado', packs_disponibles: 21, vinculos: [{ aviso: 'MLA5', variante: null, factor: 2 }] }] }
+    const bad = { grupos: [...report.grupos, { grupo: 'Roto', packs_disponibles: 1, vinculos: [{ aviso: 'x', factor: 1 }] }] }
+    assert.match(await failed(panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify(bad) })), /error=Aviso inválido/)
+    assert.equal((await panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify(report) })).status, 303)
+    await service.idle()
+    assert.equal(ml.items.MLA5.available_quantity, 10)
+    // Una venta cerrada entre la exportación y la importación igual se descuenta.
+    ml.orders[107] = { ...ml.orders[100], id: 107, status: 'paid', shipping: {}, date_closed: new Date(clock - 30000).toISOString(),
+      order_items: [{ item: { id: 'MLA5' }, quantity: 1 }] }
+    await hook(sale(107)); await service.idle()
+    assert.equal(ml.items.MLA5.available_quantity, 9)
+    assert.match(await failed(panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify(report) })), /error=Ya existe/)
+    assert.match(await (await panel('/panel/stock')).text(), /Importado x2/)
+    // «Mismo aviso para todas»: un solo valor para todas las familias de la cuenta, y el aviso de guardado.
+    const saved = (await panel('/panel/stock/resumen', { cuenta: '7', todas_aviso: 'on', aviso_todas: '5' })).headers.get('location')
+    const after = await (await panel(saved)).text()
+    assert.match(after, /name="aviso_1" type="number" min="0" value="5"/)
+    assert.match(after, /name="aviso_2" type="number" min="0" value="5"/)
+    assert.match(after, /class="toast ok"/)
+    // La página de stock: exportar, buscador y pestañas de cuenta (el resumen del negocio está en Inicio).
+    const board = await (await panel('/panel/stock')).text()
+    assert.match(board, /⤓ Exportar familias/)
+    assert.match(board, /id="resultados-7"/)
+    assert.doesNotMatch(board, /class="tablero"/)
+    // Cada cuenta en su pestaña y un formulario vuelve a su pestaña.
+    assert.ok(board.includes('<nav class="pestanas" aria-label="Cuentas"><a data-swap href="/panel/stock?cuenta=7" aria-current="page">MASTERPET'))
+    assert.match(decodeURIComponent((await panel('/panel/stock/resumen', { cuenta: '7' })).headers.get('location')), /&cuenta=7$/)
+    // Renombrar familia: con nombre nuevo, sin repetir otro.
+    assert.match(decodeURIComponent((await panel('/panel/stock/grupo/renombrar', { grupo: '1', nombre: 'Importado' })).headers.get('location')), /error=Ya existe/)
+    assert.match(decodeURIComponent((await panel('/panel/stock/grupo/renombrar', { grupo: '1', nombre: 'Max diez kilos' })).headers.get('location')), /ok=Familia renombrada/)
+    await panel('/panel/stock/grupo/renombrar', { grupo: '1', nombre: 'Max 10 kg' })
+    // Exportar: el mismo formato que la importación, con stock y aviso por correo.
+    const exported = await panel('/panel/stock/exportar?cuenta=7')
+    assert.match(exported.headers.get('content-disposition'), /attachment; filename="familias-7-/)
+    const backup = await exported.json()
+    assert.deepEqual(backup.grupos.map(g => [g.grupo, g.avisar_con]), [['Importado', 5], ['Max 10 kg', 5]])
+    assert.ok(backup.grupos[1].vinculos.some(v => v.aviso === 'MLA3' && v.factor === 4))
+    // Copias automáticas: quitar un aviso deja una copia descargable con el aviso todavía adentro.
+    await panel('/panel/stock/aviso/quitar', { cuenta: '7', aviso: 'MLA5', variante: '' })
+    const copies = await (await panel('/panel/stock')).text()
+    const copyId = /exportar\?cuenta=7&(?:amp;)?copia=(\d+)">Descargar/.exec(copies)?.[1]
+    assert.ok(copyId, 'hay una copia automática')
+    const restored = await (await panel(`/panel/stock/exportar?cuenta=7&copia=${copyId}`)).json()
+    assert.ok(restored.grupos[0].vinculos.some(v => v.aviso === 'MLA5'))
+    await panel('/panel/stock/familia/agregar', [['cuenta', '7'], ['familia', '2'], ['grupo', '2'], ['sel', 'MLA5:'], ['f:MLA5:', '2']])
+
+    // Reinicio: el stock, las ventas y la autorización cifrada siguen.
+    await service.close()
+    await open()
+    const html = await (await panel('/panel/stock')).text()
+    assert.match(html, /<td><b>5<\/b>/)
+    assert.match(html, /<td>105<\/td>/)
+    await hook(sale(105)); await service.idle()
+    assert.equal(ml.items.MLA1.available_quantity, 5)
+    assert.ok(!logs.join('\n').includes('a1') && !logs.join('\n').includes('secreto'), 'el registro no muestra tokens')
+    // Si Mercado Libre revoca la autorización, avisa por correo una sola vez.
+    ml.refresh = 'revocado'
+    clock += 7 * 3600000
+    await service.blocks.get('stock').round(); await service.blocks.get('stock').round()
+    assert.equal(mails.filter(([, subject]) => /Reconectá MASTERPET/.test(subject)).length, 1)
+    assert.match(await (await panel('/panel/ajustes')).text(), /Reconectá la cuenta/)
+
+    const wrong = () => fetch(base + '/panel', { headers: { Authorization: 'Basic ' + Buffer.from('x:mal').toString('base64') } })
+    for (let i = 0; i < 10; i++) assert.equal((await wrong()).status, 401)
+    assert.equal((await wrong()).status, 429)
+    assert.equal((await panel('/panel')).status, 429)
+  } finally {
+    await service?.close().catch(() => {})
+    ml.server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('el correo sigue el diálogo SMTP y separa los puntos', async () => {
+  const seen = []
+  const smtp = createTcp(sock => {
+    sock.setEncoding('utf8')
+    let data = false
+    sock.write('220 hola\r\n')
+    sock.on('data', chunk => {
+      for (const line of chunk.split('\r\n').filter(Boolean)) {
+        seen.push(line)
+        if (data) { if (line === '.') { data = false; sock.write('250 ok\r\n') } continue }
+        // Como DonWeb: un saludo sin dominio completo se rechaza con 504.
+        if (line.startsWith('EHLO')) sock.write(/^EHLO [\w-]+\.[\w.-]+$/.test(line) ? '250-hola\r\n250 AUTH PLAIN\r\n' : '504 5.5.2 need fully-qualified hostname\r\n')
+        else if (line === 'AUTH LOGIN' || line === Buffer.from('u').toString('base64')) sock.write('334 sigue\r\n')
+        else if (line === Buffer.from('p').toString('base64')) sock.write('235 ok\r\n')
+        else if (line.startsWith('AUTH')) sock.write('504 5.7.4 Unrecognized authentication type\r\n')
+        else if (line === Buffer.from('secreta').toString('base64')) sock.write('535 5.7.8 authentication failed\r\n')
+        else if (line === 'DATA') { data = true; sock.write('354 dale\r\n') }
+        else if (line === 'QUIT') sock.end('221 chau\r\n')
+        else sock.write('250 ok\r\n')
+      }
+    })
+  })
+  const port = await listen(smtp)
+  try {
+    await assert.rejects(smtpSend({ host: '127.0.0.1', port, user: 'u', pass: 'p', from: 'a@example.com', helo: 'stock' }, 'b@example.com',
+      's', 't', (p, h) => tcpConnect(p, h)), /504 al saludo/)
+    // Una contraseña rechazada no aparece en el error (ni en texto ni en base64).
+    await assert.rejects(smtpSend({ host: '127.0.0.1', port, user: 'u', pass: 'secreta', from: 'a@example.com', helo: 'ventas.example.com' }, 'b@example.com',
+      's', 't', (p, h) => tcpConnect(p, h)), e => /535 a la contraseña/.test(e.message) && !e.message.includes('secreta') && !e.message.includes(Buffer.from('secreta').toString('base64')))
+    await smtpSend({ host: '127.0.0.1', port, user: 'u', pass: 'p', from: 'a@example.com', helo: 'ventas.example.com' }, 'b@example.com',
+      'Stock bajo', '.punto inicial\nsegunda', (p, h) => tcpConnect(p, h))
+    assert.ok(seen.includes('MAIL FROM:<a@example.com>') && seen.includes('RCPT TO:<b@example.com>'))
+    assert.ok(seen.includes('..punto inicial'))
+    await assert.rejects(smtpSend({ host: '127.0.0.1', port, user: 'u', pass: 'p', from: 'a@example.com' }, 'x\r\nRCPT', 's', 't'))
+  } finally { smtp.close() }
+})
+
+// Neto de prueba en centavos con los tramos del Mercado Libre falso.
+const netOf = (cents, type, bp) => cents - Math.round(fakeFee(cents / 100, type) * 100) - fakeShipping(cents / 100) * 100 - Math.ceil(cents * bp / 10000)
+const money = cents => '\\$' + (cents / 100).toLocaleString('es-AR').replace('.', '\\.')
+
+test('precio: el menor de la grilla de $100 que deja al menos lo mismo, con pocas consultas', async () => {
+  for (const type of ['gold_special', 'gold_pro']) {
+    for (let target = 500000; target < 6000000; target += 77700) {
+      let quotes = 0
+      const quote = async price => { quotes++; return { price, net: netOf(price, type, 20), rate: 1 - fakePercent[type] - 0.002 } }
+      const r = await findPrice(target, quote, 2000000)
+      assert.ok(r.net >= target && r.price % STEP === 0)
+      assert.ok(r.price === STEP || netOf(r.price - STEP, type, 20) < target, 'con $100 menos no alcanza')
+      assert.ok(quotes <= 12, `${quotes} consultas para ${target}`)
+      // Contra el barrido de $100 en $100: igual, salvo cuando el envío más caro deja un precio más bajo del otro lado del tramo.
+      let brute = STEP
+      while (netOf(brute, type, 20) < target) brute += STEP
+      if (r.price !== brute) assert.ok(brute < 3300000 && r.price >= 3300000, `${type} ${target}: ${r.price} contra ${brute}`)
+    }
+  }
+})
+
+test('cuotas: campaña vigente del aviso o ninguna', () => {
+  const offer = (type, ids) => [{ channel: 'marketplace', available_campaigns: [{ listing_type_id: type, available_campaigns: ids.map(campaign_id => ({ campaign_id })) }] }]
+  assert.equal(campaignTag({ listing_type_id: 'gold_special', tags: [] }, offer('gold_special', ['no-campaign', '3x_campaign'])), '')
+  assert.equal(campaignTag({ listing_type_id: 'gold_special', tags: ['3x_campaign'] }, offer('gold_special', ['no-campaign', '3x_campaign'])), '3x_campaign')
+  assert.throws(() => campaignTag({ listing_type_id: 'gold_special', tags: ['6x_campaign'] }, offer('gold_special', ['no-campaign', '3x_campaign'])), /ya no ofrece/)
+  assert.throws(() => campaignTag({ listing_type_id: 'gold_pro', tags: [] }, offer('gold_special', ['no-campaign'])), /cuotas/)
+  assert.throws(() => campaignTag({ listing_type_id: 'gold_special', tags: ['supermarket_eligible'] }, offer('gold_special', ['no-campaign'])), /Supermercado/)
+})
+
+test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción, impuestos, envíos y PDF', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'precios-'))
+  const ml = fakeMercadoLibre()
+  const mlPort = await listen(ml.server)
+  const probe = createServer()
+  const port = await listen(probe)
+  await new Promise(ok => probe.close(ok))
+  const base = `http://127.0.0.1:${port}`
+  const mails = []
+  const service = await portal({
+    database: join(dir, 'stock.db'), publicUrl: base, appId: '555', clientSecret: 'secreto', callbackKey: 'c'.repeat(64),
+    panelPassword: 'contraseña-de-prueba', secretKey: 'd'.repeat(64), api: `http://127.0.0.1:${mlPort}`, auth: 'https://auth.example.invalid',
+    smtp: { host: 'smtp.example.invalid', user: 'u', pass: 'p', from: 'stock@example.com' },
+    sendMail: async (_smtp, _to, subject, text) => { mails.push([subject, text]) }, log: () => {}, spacing: 0, blocks: localBlocks, restart: () => {},
+  })
+  await new Promise(ok => service.server.listen(port, '127.0.0.1', ok))
+  const authz = 'Basic ' + Buffer.from('x:contraseña-de-prueba').toString('base64')
+  const panel = (path, fields) => fetch(base + path, fields ? {
+    method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
+    headers: { Authorization: authz, Origin: base, 'Content-Type': 'application/x-www-form-urlencoded' },
+  } : { headers: { Authorization: authz }, redirect: 'manual' })
+  const where = async response => decodeURIComponent((await response).headers.get('location') ?? '')
+  const hook = resource => fetch(`${base}/webhooks/mercadolibre/${'c'.repeat(64)}`, { method: 'POST',
+    body: JSON.stringify({ topic: 'items_prices', application_id: 555, user_id: 7, resource }) })
+  const cheapest = (target, type) => { let p = STEP; while (netOf(p, type, 20) < target) p += STEP; return p }
+  try {
+    const go = new URL((await panel('/panel/conectar')).headers.get('location'))
+    await panel(`/panel/oauth?code=abc&state=${go.searchParams.get('state')}`)
+    await panel('/panel/ajustes', { correo: 'dueno@example.com' }); await panel('/panel/stock/intervalo', { intervalo: 0 })
+    // Impuestos de las últimas ventas: 20 de retenciones sobre 10.000 vendidos (dos cargos de la misma venta) = 0,2 %.
+    ml.orders[1] = { id: 1 }
+    ml.search = [1]
+    ml.billing = [{ order_id: 1, payment_info: [{ tax_details: [{ original_amount: 25, refunded_amount: 5 }] }],
+      details: [{ sales_info: [{ transaction_amount: 10000 }] }, { sales_info: [{ transaction_amount: 10000 }] }] }]
+
+    const page = await (await panel('/panel/precios')).text()
+    assert.match(page, /aria-current="page">Precios dinámicos/)
+    assert.ok(page.includes('<a data-swap href="/panel/precios?cuenta=7" aria-current="page">MASTERPET'))
+    assert.match(page, /id="prod-U1"/)
+    assert.doesNotMatch(page, /id="prod-U2"/, 'un producto con una sola opción no se iguala')
+
+    // Calcular no escribe nada; la opción en cuotas queda al menor precio que deja lo mismo que la principal.
+    const plan = await where(panel('/panel/precios/calcular', { cuenta: '7', producto: 'U1', principal: 'MLA1', precio: '20.000' }))
+    assert.match(plan, /^\/panel\/precios\?plan=/)
+    const preview = await (await panel(plan)).text()
+    assert.deepEqual(ml.pricePuts, [])
+    const first = cheapest(netOf(2000000, 'gold_special', 20), 'gold_pro')
+    assert.match(preview, new RegExp(`<b>${money(first)}</b>`))
+    assert.match(preview, /impuestos \$40/)
+    const id = /name="plan" value="([^"]+)"/.exec(preview)[1]
+    assert.match(await where(panel('/panel/precios/aplicar', { plan: id })), /ok=2 precio/)
+    assert.deepEqual(ml.pricePuts, [['MLA1', 20000], ['MLA4', first / 100]])
+    assert.match(await where(panel('/panel/precios/aplicar', { plan: id })), /error=El cálculo venció o ya se aplicó/)
+    assert.match(await (await panel('/panel/precios')).text(), /a mano desde la página/)
+
+    // Automático: cambia la principal en Mercado Libre y se iguala la opción; el aviso de la opción no dispara nada.
+    assert.match(await where(panel('/panel/precios/regla', { cuenta: '7', producto: 'U1', principal: 'MLA1', automatico: 'on' })), /ok=Automático/)
+    ml.prices.MLA1 = 40000
+    await hook('/items/MLA1/prices')
+    await service.idle()
+    assert.deepEqual(ml.pricePuts.slice(2), [['MLA4', cheapest(netOf(4000000, 'gold_special', 20), 'gold_pro') / 100]])
+    assert.match(mails.at(-1)[0], /^Precios: /)
+    await hook('/items/MLA4/prices')
+    await service.idle()
+    assert.equal(ml.pricePuts.length, 3)
+
+    // Con promoción o automatización de Mercado Libre la opción queda pendiente, con el motivo.
+    ml.promotions.MLA4 = 20000
+    const blocked = await (await panel(await where(panel('/panel/precios/calcular', { cuenta: '7', producto: 'U1', principal: 'MLA1', precio: '' })))).text()
+    assert.match(blocked, /Queda sin igualar: tiene una promoción/)
+    ml.promotions = {}
+    ml.automated.MLA1 = true
+    assert.match(await where(panel('/panel/precios/calcular', { cuenta: '7', producto: 'U1', principal: 'MLA1', precio: '' })), /^\/panel\/precios\?error=La principal tiene la automatización/)
+    ml.automated = {}
+
+    // Impuestos a mano y errores que vuelven a la sección de precios.
+    assert.match(await where(panel('/panel/precios/impuestos', { cuenta: '7', porcentaje: '1,5' })), /ok=Impuestos de la cuenta: 1,5 %/)
+    assert.match(await (await panel('/panel/precios')).text(), /value="1,5"/)
+    assert.match(await where(panel('/panel/precios/calcular', { cuenta: '7', producto: 'U1', principal: 'MLA9', precio: '1' })), /^\/panel\/precios\?error=/)
+    assert.match(await where(panel('/panel/precios/calcular', { cuenta: '7', producto: 'U1', principal: 'MLA1', precio: 'mucho' })), /error=Escribí el precio/)
+
+    // Etiquetas: un carrito (dos ventas, un envío) es una etiqueta; las entregadas no se consultan.
+    const paid = (id, shipping, tags = [], item = 'MLA1') => ({ id, status: 'paid', tags, date_created: '2026-11-24T10:00:00-03:00', shipping: { id: shipping },
+      order_items: [{ item: { id: item, title: ml.items[item].title }, quantity: 2 }] })
+    Object.assign(ml.orders, { 201: paid(201, 901, ['not_delivered']), 202: paid(202, 901, [], 'MLA4'), 203: paid(203, 903, ['delivered']), 204: paid(204, 904) })
+    ml.search = [201, 202, 203, 204]
+    ml.substatus = { 904: 'printed' }
+    ml.shipments[903] = 'delivered'
+    const labelsPage = await (await panel('/panel/etiquetas')).text()
+    assert.match(labelsPage, /aria-current="page">Etiquetas/)
+    assert.ok(labelsPage.includes('<div id="etiquetas" data-cuenta="7">'))
+    const pendingRows = await (await panel('/panel/etiquetas/envios?cuenta=7&estado=imprimir')).json()
+    assert.deepEqual(pendingRows.rows.map(r => [r.shipment, r.orders, r.lines.length, r.lines[0].thumb]), [['901', ['201', '202'], 2, 'https://foto.example/1.jpg']])
+    assert.deepEqual((await (await panel('/panel/etiquetas/envios?cuenta=7&estado=entregar')).json()).rows.map(r => r.shipment), ['904'])
+    assert.equal((await panel('/panel/etiquetas/envios?cuenta=8&estado=imprimir')).status, 404)
+    // Archivos del navegador: comprimidos, con su tipo, y nada fuera de la carpeta.
+    const script = await fetch(base + '/panel/etiquetas/archivos/app.js', { headers: { Authorization: authz, 'Accept-Encoding': 'gzip' } })
+    assert.equal(script.status, 200)
+    assert.match(script.headers.get('content-type'), /javascript/)
+    assert.equal((await panel('/panel/etiquetas/archivos/lib/pdf.worker.mjs')).status, 200)
+    assert.equal((await panel('/panel/etiquetas/archivos/..%2Fstock.mjs')).status, 404)
+    assert.equal((await panel('/panel/etiquetas/archivos/lib/standard_fonts/FoxitSerif.pfb')).status, 200)
+    // El PDF oficial: sólo por POST desde la página, sólo envíos listos, todos en un pedido.
+    const labelPdf = await panel('/panel/etiquetas/pdf', [['cuenta', '7'], ['envio', '901'], ['envio', '904']])
+    assert.equal(labelPdf.status, 200)
+    assert.match(labelPdf.headers.get('content-type'), /application\/pdf/)
+    assert.equal(Buffer.from(await labelPdf.arrayBuffer()).subarray(0, 5).toString(), '%PDF-')
+    assert.deepEqual(ml.labelCalls, ['901,904'])
+    assert.equal((await fetch(base + '/panel/etiquetas/pdf', { method: 'POST', headers: { Authorization: authz }, body: 'cuenta=7&envio=901' })).status, 403)
+    const stale = await panel('/panel/etiquetas/pdf', [['cuenta', '7'], ['envio', '903']])
+    assert.equal(stale.status, 400)
+    assert.match(await stale.text(), /ya no está listo para imprimir/)
+    assert.equal((await panel('/panel/etiquetas/pdf', [['cuenta', '7']])).status, 400)
+    assert.deepEqual(ml.labelCalls, ['901,904'], 'un envío que no está listo no pide etiquetas')
+
+    // Orden de las secciones: Stock, Precios y Etiquetas de entrada; se cambia, se guarda y la dirección sola abre la primera.
+    const navOrder = async () => [...(await (await panel('/panel/precios')).text()).matchAll(/data-seccion="(\w+)"/g)].map(m => m[1])
+    assert.deepEqual(await navOrder(), ['stock', 'precios', 'etiquetas'])
+    assert.equal((await fetch(base + '/', { redirect: 'manual' })).headers.get('location'), '/panel/stock')
+    assert.equal((await panel('/panel/secciones', { orden: 'etiquetas,stock,precios' })).status, 204)
+    assert.deepEqual(await navOrder(), ['etiquetas', 'stock', 'precios'])
+    assert.equal((await fetch(base + '/', { redirect: 'manual' })).headers.get('location'), '/panel/etiquetas')
+    assert.equal((await panel('/panel/secciones', { orden: 'stock,stock,precios' })).status, 400)
+    assert.equal((await fetch(base + '/panel/secciones', { method: 'POST', headers: { Authorization: authz }, body: 'orden=stock,precios,etiquetas' })).status, 403)
+  } finally {
+    await service.close().catch(() => {})
+    ml.server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('bloques desde GitHub: versión fija, sólo de la cuenta dueña, copia guardada si GitHub no responde', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bloques-'))
+  const files = {
+    'bloques/prueba/bloque.mjs': "export default ctx => ({ id: 'prueba', title: 'Bloque de prueba', page: () => '<h1>Prueba</h1><p>hola</p>', route: ({ path }) => path === '/panel/prueba/dato' ? { body: 'dato' } : null })",
+    'bloques/prueba/archivos/nota.txt': 'hola', 'README.md': 'repo', '.github/ci.yml': 'no se baja',
+  }
+  let down = false
+  const calls = []
+  const gh = createServer((req, res) => {
+    calls.push(req.url)
+    const json = v => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(v))
+    if (down) return res.writeHead(503).end()
+    if (req.url === '/repos/reyalejandro/bloque-prueba/git/trees/v1.0.0?recursive=1') return json({ tree: Object.entries(files).map(([path, c]) => ({ path, type: 'blob', size: c.length })) })
+    if (req.url === '/repos/reyalejandro/bloque-prueba/tags?per_page=30') return json([{ name: 'v1.1.0' }, { name: 'v1.0.0' }])
+    const raw = req.url.startsWith('/raw/reyalejandro/bloque-prueba/v1.0.0/') && decodeURIComponent(req.url.slice('/raw/reyalejandro/bloque-prueba/v1.0.0/'.length))
+    if (raw && files[raw]) return res.writeHead(200).end(files[raw])
+    res.writeHead(404).end()
+  })
+  const ghPort = await listen(gh)
+  let base, restarts = 0
+  const config = {
+    database: join(dir, 'portal.db'), publicUrl: 'http://127.0.0.1:1', appId: '555', clientSecret: 'secreto', callbackKey: 'c'.repeat(64),
+    panelPassword: 'contraseña-de-prueba', secretKey: 'd'.repeat(64), api: 'http://127.0.0.1:1', log: () => {}, spacing: 0,
+    github: { api: `http://127.0.0.1:${ghPort}`, raw: `http://127.0.0.1:${ghPort}/raw` },
+    blocks: [{ repo: 'reyalejandro/bloque-prueba', ref: 'v1.0.0', path: 'bloques/prueba' }, { repo: 'otra-cuenta/bloque', ref: 'v1.0.0', path: '' }], restart: () => { restarts++ },
+  }
+  const authz = 'Basic ' + Buffer.from('x:contraseña-de-prueba').toString('base64')
+  const panel = (path, fields) => fetch(base + path, fields ? {
+    method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
+    headers: { Authorization: authz, Origin: base, 'Content-Type': 'application/x-www-form-urlencoded' },
+  } : { headers: { Authorization: authz }, redirect: 'manual' })
+  const where = async response => decodeURIComponent((await response).headers.get('location') ?? '')
+  let service
+  // Cada apertura en un puerto nuevo: el cliente de pruebas conserva conexiones al puerto anterior.
+  const open = async () => {
+    const probe = createServer()
+    const port = await listen(probe)
+    await new Promise(ok => probe.close(ok))
+    base = config.publicUrl = `http://127.0.0.1:${port}`
+    service = await portal(config)
+    await new Promise(ok => service.server.listen(port, '127.0.0.1', ok))
+  }
+  try {
+    await open()
+    assert.deepEqual([...service.blocks.keys()], ['prueba'])
+    assert.match(service.problems.join(), /otra-cuenta\/bloque@v1.0.0: Sólo se aceptan bloques de la cuenta reyalejandro/)
+    const pageHtml = await (await panel('/panel/prueba')).text()
+    assert.match(pageHtml, /aria-current="page">Bloque de prueba/)
+    assert.match(pageHtml, /<p>hola<\/p>/)
+    assert.equal(await (await panel('/panel/prueba/dato')).text(), 'dato')
+    assert.equal((await fetch(base + '/', { redirect: 'manual' })).headers.get('location'), '/panel/prueba')
+    const saved = join(dir, 'bloques', 'reyalejandro__bloque-prueba@v1.0.0')
+    const { existsSync } = await import('node:fs')
+    assert.ok(existsSync(join(saved, 'bloques', 'prueba', 'archivos', 'nota.txt')))
+    assert.ok(!existsSync(join(saved, '.github')), 'los archivos ocultos no se bajan')
+    await service.close()
+
+    // GitHub caído: el bloque sale de la copia guardada, sin volver a pedirlo.
+    down = true
+    const before = calls.length
+    await open()
+    assert.deepEqual([...service.blocks.keys()], ['prueba'])
+    assert.equal(calls.length, before)
+    down = false
+
+    // Ajustes: versiones del repo, cambiar de versión, reiniciar para aplicar; sólo repos de la cuenta dueña.
+    const settings = await (await panel('/panel/ajustes?versiones=reyalejandro/bloque-prueba')).text()
+    assert.match(settings, /<option>v1\.1\.0<\/option>/)
+    assert.match(await where(panel('/panel/bloques/agregar', { repo: 'otra-cuenta/x', version: 'v1' })), /error=Escribí el repo como reyalejandro\/nombre/)
+    assert.match(await where(panel('/panel/bloques/agregar', { repo: 'reyalejandro/bloque-prueba', version: 'v1.1.0' })), /ok=reyalejandro\/bloque-prueba pasa a v1.1.0/)
+    assert.match(await where(panel('/panel/bloques/agregar', { repo: 'reyalejandro/otro', version: 'v1' })), /error=Ese repo no tiene bloques/)
+    assert.match(await where(panel('/panel/bloques/agregar', { repo: 'reyalejandro/otro', version: 'v1', carpeta: '../x' })), /error=Carpeta inválida/)
+    assert.match(await (await panel('/panel/ajustes')).text(), /Hay cambios sin aplicar/)
+    assert.match(await where(panel('/panel/bloques/reiniciar', {})), /ok=Reiniciando/)
+    await new Promise(ok => setTimeout(ok, 400))
+    assert.equal(restarts, 1)
+    await service.close()
+
+    // La versión nueva no existe en GitHub: el portal arranca igual y avisa en Ajustes.
+    await open()
+    assert.equal(service.blocks.size, 0)
+    assert.match(await (await panel('/panel/ajustes')).text(), /bloque-prueba@v1\.1\.0\/bloques\/prueba: GitHub respondió HTTP 404/)
+    assert.equal((await fetch(base + '/', { redirect: 'manual' })).headers.get('location'), '/panel/ajustes')
+    assert.match(await where(panel('/panel/bloques/quitar', { origen: 'reyalejandro/bloque-prueba:bloques/prueba' })), /ok=Bloque quitado/)
+    assert.doesNotMatch(await (await panel('/panel/ajustes')).text(), /reyalejandro\/bloque-prueba<\/a>/)
+  } finally {
+    await service?.close().catch(() => {})
+    gh.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la ganancia real', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'inicio-'))
+  const ml = fakeMercadoLibre()
+  const mlPort = await listen(ml.server)
+  const probe = createServer()
+  const port = await listen(probe)
+  await new Promise(ok => probe.close(ok))
+  const base = `http://127.0.0.1:${port}`
+  const blocks = ['inicio', 'stock'].map(name => ({ dir: fileURLToPath(new URL(`./bloques/${name}/`, import.meta.url)) }))
+  const service = await portal({
+    database: join(dir, 'portal.db'), publicUrl: base, appId: '555', clientSecret: 'secreto', callbackKey: 'c'.repeat(64),
+    panelPassword: 'contraseña-de-prueba', secretKey: 'd'.repeat(64), api: `http://127.0.0.1:${mlPort}`, auth: 'https://auth.example.invalid',
+    log: () => {}, spacing: 0, blocks, restart: () => {}, now: () => Date.parse('2026-11-23T15:00:00Z'),
+  })
+  await new Promise(ok => service.server.listen(port, '127.0.0.1', ok))
+  const authz = 'Basic ' + Buffer.from('x:contraseña-de-prueba').toString('base64')
+  const panel = (path, fields) => fetch(base + path, fields ? {
+    method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
+    headers: { Authorization: authz, Origin: base, 'Content-Type': 'application/x-www-form-urlencoded' },
+  } : { headers: { Authorization: authz }, redirect: 'manual' })
+  const inicio = service.blocks.get('inicio')
+  try {
+    const go = new URL((await panel('/panel/conectar')).headers.get('location'))
+    await panel(`/panel/oauth?code=abc&state=${go.searchParams.get('state')}`)
+    // Una familia: MLA1 ×1 y MLA2 ×2 (cada MLA2 son dos unidades).
+    await panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify({ grupos: [{ grupo: 'Max', packs_disponibles: 50, vinculos: [{ aviso: 'MLA1', factor: 1 }, { aviso: 'MLA2', factor: 2 }] }] }) })
+    const order = (id, total, ship, item, qty) => ({ id, status: 'paid', seller: { id: 7 }, tags: [], date_created: '2026-11-20T12:00:00-03:00', date_closed: '2026-11-20T12:00:00-03:00',
+      total_amount: total, shipping: { id: ship }, order_items: [{ item: { id: item, title: 'Producto ' + item }, quantity: qty, unit_price: total / qty }] })
+    // Flex en Lanús ($79.156, desde el umbral), drop-off ($15.831,20) y Flex en una localidad que no está en la tabla ($20.000).
+    Object.assign(ml.orders, { 501: order(501, 79156, 951, 'MLA1', 5), 502: order(502, 15831.2, 952, 'MLA2', 1), 503: order(503, 20000, 953, 'MLA77', 1) })
+    ml.search = [501, 502, 503]
+    ml.logistic = { 951: 'self_service', 952: 'xd_drop_off', 953: 'self_service' }
+    ml.city = { 951: 'Lanús', 953: 'Villa Desconocida' }
+    ml.costs = { 951: { gross_amount: 4990, senders: [{ user_id: 7, cost: 0, compensation: 0 }] }, 952: { gross_amount: 7490, senders: [{ user_id: 7, cost: 2500, compensation: 0 }] },
+      953: { gross_amount: 3000, senders: [{ user_id: 7, cost: 0, compensation: 0 }] } }
+    const charge = (sub, amount) => ({ charge_info: { detail_sub_type: sub, detail_amount: amount, transaction_detail: sub === 'CVFV' ? 'Cargo por vender' : 'Costo por unidad vendida' }, discount_info: { discount_amount: 0 } })
+    ml.billing = [{ order_id: 501, details: [charge('CVFV', 12924.95), charge('CVFF', 13700)], payment_info: [{ tax_details: [{ original_amount: 79.16, refunded_amount: 0 }] }] },
+      { order_id: 502, details: [charge('CVFV', 2612.15), charge('CVFF', 2740)] }]
+    await inicio.sync()
+
+    // Costos: $3.600 por unidad de la familia, embalaje $1.815 por venta y monotributo $30.400 por mes.
+    await panel('/panel/inicio/costos', { cuenta: '7', familia_1: '3600', nombre_1: 'Embalaje', monto_1: '1.815', cada_1: 'venta', activo_1: 'on',
+      nombre_2: 'Monotributo', monto_2: '30.400', cada_2: 'mes', activo_2: 'on', nombre_3: 'Luz', monto_3: '', cada_3: 'mes', activo_3: 'on',
+      nombre_4: '', monto_4: '', cada_4: 'mes', nombre_5: 'Ingresos Brutos', monto_5: '0', cada_5: 'porcentaje', activo_5: 'on' })
+    const november = inicio.period(new URLSearchParams({ periodo: 'rango', desde: '2026-11-01', hasta: '2026-11-30' }))
+    let e = inicio.economics('7', november.from, november.to)
+    assert.equal(e.revenue, 11498720)
+    // Lo que deja Mercado Libre: comisiones, cargos fijos, retenciones, envío drop-off y el 10 % del envío Flex desde el umbral (estimado).
+    assert.equal(e.pocket, 11498720 - 1553710 - 1644000 - 7916 - (250000 - 49900))
+    assert.equal(e.fixyTotal, 825000, 'Lanús es GBA 1')
+    assert.equal(e.cogs, 5 * 360000 + 2 * 360000)
+    assert.equal(e.real, e.pocket - 825000 - 2520000 - 3 * 181500 - 3000000)
+    assert.deepEqual([e.missingCost, e.missingZones.size, e.pending], [1, 1, 1])
+    assert.equal(e.sales.find(s => s.order_id === '503').ship, 0, 'sin zona no se cuenta un costo a medias')
+
+    const q = new URLSearchParams({ cuenta: '7', periodo: 'rango', desde: '2026-11-01', hasta: '2026-11-30' })
+    const resumen = await (await panel('/panel/inicio?' + q)).text()
+    assert.match(resumen, /aria-current="page">Inicio/)
+    assert.match(resumen, /Ganancia real/)
+    assert.match(resumen, /1 venta\(s\) sin costo de mercadería/)
+    const envios = await (await panel('/panel/inicio?' + q + '&ver=envios')).text()
+    assert.match(envios, /Gastado en envíos<\/span><b>\$10\.251<\/b>/, '7.751 Flex (8.250 − 499) + 2.500 drop-off')
+    assert.match(envios, /Fixy \$8\.250 − Mercado Libre \$499 \(estimado\)/)
+    const soloDrop = await (await panel('/panel/inicio?' + q + '&ver=envios&log=dropoff')).text()
+    assert.match(soloDrop, /Gastado en envíos<\/span><b>\$2\.500<\/b>/)
+    const bolsillo = await (await panel('/panel/inicio?' + q + '&ver=ganancia&modo=bolsillo')).text()
+    assert.match(bolsillo, /conic-gradient/)
+    assert.match(bolsillo, /Te queda/)
+    const costos = await (await panel('/panel/inicio?cuenta=7&ver=costos')).text()
+    assert.match(costos, /Villa Desconocida/)
+    assert.doesNotMatch(costos, /name="nombre_4"/, 'un gasto sin nombre se borra')
+
+    // Una localidad nueva se asigna una vez: Flex debajo del umbral cobra el 100 % del envío de Mercado Libre.
+    await panel('/panel/inicio/envios', { cuenta: '7', 'tarifa_CABA': '5.233', 'tarifa_GBA 1': '8.250', 'tarifa_GBA 2': '9.665', 'tarifa_GBA 3': '11.062', 'zona:Villa Desconocida': 'GBA 2' })
+    e = inicio.economics('7', november.from, november.to)
+    assert.equal(e.missingZones.size, 0)
+    assert.equal(e.sales.find(s => s.order_id === '503').ship, 966500 - 300000)
+  } finally {
+    await service.close().catch(() => {})
+    ml.server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

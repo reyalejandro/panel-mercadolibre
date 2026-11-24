@@ -1,0 +1,19 @@
+# Stock dinámico
+
+Cada venta de Mercado Libre baja el stock de su familia de publicaciones. El padre (×1) muestra el stock y cada hijo ×N muestra stock ÷ N.
+
+- **Ventas:** las avisa `orders_v2`. Cada 1 minuto (configurable) una revisión de respaldo corrige lo que se haya perdido. Cada venta queda registrada por orden y familia: nunca descuenta dos veces.
+- **Escritura:** los avisos del mismo User Product se escriben una vez, en la dirección de venta y con `x-version`. Los Full no se tocan.
+- **Cancelaciones antes de despachar:** vuelven al stock enseguida.
+- **Devoluciones (venta cancelada después de despachar):** quedan «en camino» y suman cuando llegan al depósito.
+  - Con reclamo, cuando el tramo hacia la dirección del vendedor figura entregado. Las devoluciones parciales suman sólo lo devuelto.
+  - Sin reclamo, cuando el envío figura devuelto.
+  - También se pueden sumar a mano con «Ya la recibí».
+- **Página:**
+  - cantidades con «para todas»;
+  - buscador con foto;
+  - familias, que se pueden renombrar;
+  - copias automáticas antes de cada cambio que borra o pisa;
+  - exportar e importar;
+  - descontado por día y últimas ventas.
+- **Correo:** avisa cuando una familia llega al número elegido.

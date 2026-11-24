@@ -1,0 +1,16 @@
+# Inicio
+
+El resumen del negocio y lo que realmente se gasta y se gana en Mercado Libre. Cuatro apartados: **Resumen**, **Envíos**, **Ganancia** y **Costos**.
+
+- **Datos exactos de Mercado Libre:** cada 15 minutos trae las ventas de los últimos 60 días con sus cargos (`/billing/integration/group/ML/order/details`: comisión `CVFV`, cargo fijo `CVFF`, retenciones), el costo de envío (`/shipments/{id}/costs`) y la localidad de entrega. Quedan guardados: la página abre al instante.
+- **Envíos:** por día, semana o mes, con búsqueda y filtro Flex / drop-off (los dos de entrada).
+  - **Drop-off:** se toma lo que cobra Mercado Libre.
+  - **Flex:** el transporte cobra por zona (tarifas editables) y Mercado Libre paga su parte. Mientras no la informe, se estima con el 100 % de su costo debajo del umbral (por defecto $33.000 por compra) y con el porcentaje configurado desde el umbral (por defecto 10 %).
+  - Una localidad que no está en la tabla de partidos se elige una sola vez y queda guardada.
+- **Ganancia:** gráfico de torta con dos vistas.
+  - **Lo que deja Mercado Libre:** lo que te deposita.
+  - **Ganancia real:** descuenta además el transporte, el costo de la mercadería y los gastos del negocio. No descuenta ocio ni inversiones.
+- **Costos:**
+  - el costo por unidad de cada familia de stock (si está el bloque de stock);
+  - gastos por venta, por unidad, por mes (se reparten según los días del período), como porcentaje de lo vendido o por envío Flex o drop-off;
+  - las tarifas del transporte.

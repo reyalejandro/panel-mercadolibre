@@ -1,0 +1,452 @@
+// Bloque «Inicio»: el resumen del negocio y lo que realmente se gasta y se gana en Mercado Libre.
+// Resumen (ventas, comparaciones, lo que hay que saber), Envíos (lo que costó cada envío, Flex con Fixy y drop-off),
+// Ganancia (lo que deja Mercado Libre y la ganancia real después de todos los gastos) y Costos (todo editable).
+// Los datos de cada venta se traen en segundo plano y quedan guardados: la página abre al instante.
+export default function inicio(ctx) {
+  const { db, ml, setting, save, tx, now, log, esc, norm, date, dayMonth, queue, accounts } = ctx
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ventas_economia(account TEXT NOT NULL, order_id TEXT NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL,
+      total INTEGER NOT NULL, units INTEGER NOT NULL, items TEXT NOT NULL, shipment TEXT NOT NULL DEFAULT '', logistic TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '', ship_list INTEGER NOT NULL DEFAULT 0, ship_seller INTEGER NOT NULL DEFAULT 0,
+      flex_comp INTEGER NOT NULL DEFAULT 0, fee_pct INTEGER NOT NULL DEFAULT 0, fee_fixed INTEGER NOT NULL DEFAULT 0, fee_other INTEGER NOT NULL DEFAULT 0,
+      taxes INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(account, order_id));
+    CREATE INDEX IF NOT EXISTS ventas_economia_at ON ventas_economia(account, at);
+    CREATE TABLE IF NOT EXISTS costos(id INTEGER PRIMARY KEY, name TEXT NOT NULL, amount INTEGER NOT NULL DEFAULT 0, per TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS costo_familia(group_id INTEGER PRIMARY KEY, unit_cost INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS zonas_fixy(place TEXT PRIMARY KEY, zone TEXT NOT NULL);
+  `)
+  const q = sql => db.prepare(sql)
+  const has = table => !!q("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)
+  const cents = v => Math.round((Number(v) || 0) * 100)
+  const money = c => (c < 0 ? '−$' : '$') + Math.abs(Math.round(c / 100)).toLocaleString('es-AR')
+  const pct = (a, b) => b ? `${(a / b * 100).toLocaleString('es-AR', { maximumFractionDigits: 1 })} %` : '—'
+
+  // Gastos editables. Se crean vacíos (en $0) la primera vez: cada vendedor carga los suyos.
+  const PER = { venta: 'por venta', unidad: 'por unidad', mes: 'por mes', porcentaje: '% de lo vendido', flex: 'por envío Flex', dropoff: 'por envío drop-off' }
+  if (!q('SELECT 1 FROM costos').get()) {
+    for (const [name, per] of [['Embalaje', 'venta'], ['Monotributo', 'mes'], ['Luz', 'mes'], ['Expensas', 'mes'], ['Ingresos Brutos', 'porcentaje']]) {
+      q('INSERT INTO costos(name, per) VALUES(?,?)').run(name, per)
+    }
+  }
+  // Zonas de Fixy por partido (propuesta comercial de Fixy). La Matanza se reparte entre GBA 1 y 2: se toma GBA 1.
+  const ZONES = {
+    'GBA 1': ['Vicente López', 'San Martín', 'Tres de Febrero', 'La Matanza', 'Avellaneda', 'Lanús', 'Lomas de Zamora'],
+    'GBA 2': ['San Isidro', 'San Fernando', 'Tigre', 'Escobar', 'Pilar', 'José C. Paz', 'Malvinas Argentinas', 'San Miguel', 'Hurlingham', 'Ituzaingó',
+      'Morón', 'Moreno', 'Merlo', 'Ezeiza', 'Esteban Echeverría', 'Almirante Brown', 'Florencio Varela', 'Quilmes', 'Berazategui'],
+    'GBA 3': ['Zárate', 'Campana', 'Exaltación de la Cruz', 'Luján', 'General Rodríguez', 'General Las Heras', 'Marcos Paz', 'Cañuelas', 'San Vicente',
+      'Presidente Perón', 'Coronel Brandsen', 'La Plata', 'Ensenada', 'Berisso'],
+  }
+  const placeKey = s => norm(s).replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim()
+  const zoneOf = (city, state) => {
+    if (/capital federal|ciudad autonoma|caba/.test(placeKey(state)) || /capital federal|caba/.test(placeKey(city))) return 'CABA'
+    const key = placeKey(city)
+    const saved = q('SELECT zone FROM zonas_fixy WHERE place=?').get(key)?.zone
+    if (saved) return saved
+    for (const [zone, list] of Object.entries(ZONES)) if (list.some(p => placeKey(p) === key)) return zone
+    return null
+  }
+  const tariffs = () => ({ CABA: 523300, 'GBA 1': 825000, 'GBA 2': 966500, 'GBA 3': 1106200, ...JSON.parse(setting('fixy_tarifas', '{}')) })
+  const threshold = () => Number(setting('flex_umbral', 3300000))
+  const bonus = () => Number(setting('flex_bono_bp', 1000))
+
+  // ---- Sincronización: ventas de los últimos 60 días con sus cargos, envío y retenciones exactos de Mercado Libre.
+  // ponytail: dos consultas por venta nueva (costos y destino del envío) y la facturación de a 50; con miles de ventas por día, paginar por fecha.
+  const background = queue()
+  let progress = { done: 0, total: 0, running: false, at: 0 }
+  async function syncAccount(account) {
+    const from = new Date(now() - 60 * 86400000).toISOString()
+    for (let offset = 0; offset < 5000; offset += 50) {
+      const page = await ml(account, `/orders/search?${new URLSearchParams({ seller: account, sort: 'date_desc', limit: '50', offset: String(offset), 'order.date_created.from': from })}`)
+      for (const o of page?.results ?? []) {
+        const items = (o.order_items ?? []).map(l => ({ item: String(l.item?.id ?? ''), variation: String(l.item?.variation_id ?? ''), title: String(l.item?.title ?? ''), qty: Number(l.quantity) || 0, price: cents(l.unit_price) }))
+        q(`INSERT INTO ventas_economia(account, order_id, at, status, total, units, items, shipment) VALUES(?,?,?,?,?,?,?,?)
+          ON CONFLICT(account, order_id) DO UPDATE SET status=excluded.status, total=excluded.total, items=excluded.items, shipment=excluded.shipment`)
+          .run(account, String(o.id), Date.parse(o.date_created), String(o.status), cents(o.total_amount), items.reduce((t, l) => t + l.qty, 0), JSON.stringify(items), String(o.shipping?.id ?? ''))
+      }
+      if (offset + 50 >= (page?.paging?.total ?? 0)) break
+    }
+    // Detalle de las ventas que faltan, o que tienen menos de 15 días y no se revisaron hoy (la compensación Flex llega después).
+    const todo = q(`SELECT * FROM ventas_economia WHERE account=? AND status IN ('paid','partially_refunded')
+      AND (complete=0 OR (at > ? AND checked < ?)) ORDER BY at DESC`).all(account, now() - 15 * 86400000, now() - 86400000)
+    progress = { done: 0, total: todo.length, running: true, at: now() }
+    for (let i = 0; i < todo.length; i += 50) {
+      const chunk = todo.slice(i, i + 50)
+      const bill = await ml(account, `/billing/integration/group/ML/order/details?order_ids=${chunk.map(r => r.order_id).join(',')}`).catch(() => null)
+      const byOrder = new Map((bill?.results ?? []).map(b => [String(b.order_id), b]))
+      for (const r of chunk) {
+        const b = byOrder.get(r.order_id)
+        let pctFee = 0, fixed = 0, other = 0, taxes = 0
+        for (const d of b?.details ?? []) {
+          const amount = cents(d.charge_info?.detail_amount) - cents(d.discount_info?.discount_amount)
+          const sub = String(d.charge_info?.detail_sub_type ?? '')
+          if (sub === 'CVFV') pctFee += amount
+          else if (sub === 'CVFF') fixed += amount
+          else if (!/env[ií]o/i.test(String(d.charge_info?.transaction_detail ?? ''))) other += amount // el envío se toma de su recurso, sin contarlo dos veces
+        }
+        for (const p of b?.payment_info ?? []) for (const t of p.tax_details ?? []) taxes += cents(t.original_amount) - cents(t.refunded_amount)
+        let shipping = {}
+        if (r.shipment) {
+          const [costs, ship] = await Promise.all([
+            ml(account, `/shipments/${r.shipment}/costs`).catch(() => null),
+            ml(account, `/shipments/${r.shipment}`).catch(() => null)])
+          const seller = (costs?.senders ?? []).find(x => String(x.user_id) === account) ?? costs?.senders?.[0]
+          const address = ship?.destination?.shipping_address ?? ship?.receiver_address ?? {}
+          shipping = { logistic: String(ship?.logistic?.type ?? ship?.logistic_type ?? ''), list: cents(costs?.gross_amount), seller: cents(seller?.cost),
+            comp: cents(seller?.compensation), city: String(address.city?.name ?? ''), state: String(address.state?.name ?? '') }
+        }
+        q(`UPDATE ventas_economia SET logistic=?, city=?, state=?, ship_list=?, ship_seller=?, flex_comp=?, fee_pct=?, fee_fixed=?, fee_other=?, taxes=?,
+          complete=?, checked=? WHERE account=? AND order_id=?`).run(shipping.logistic ?? '', shipping.city ?? '', shipping.state ?? '', shipping.list ?? 0, shipping.seller ?? 0,
+          shipping.comp ?? 0, pctFee, fixed, other, taxes, b ? 1 : 0, now(), account, r.order_id)
+        progress.done++
+      }
+    }
+    progress = { ...progress, running: false, at: now() }
+  }
+  const sync = () => background('inicio', async () => { for (const a of accounts()) await syncAccount(a.id).catch(e => log(`inicio · cuenta ${a.id} · ${e.message}`)) })
+  let timer = null, stopped = false
+  const every = () => { if (!stopped) timer = setTimeout(() => sync().then(every), 15 * 60000) }
+
+  // ---- Cálculo de un período
+  function economics(account, from, to, { search = '', kinds = ['flex', 'dropoff'] } = {}) {
+    const words = norm(search).split(/\s+/).filter(Boolean)
+    const rows = q("SELECT * FROM ventas_economia WHERE account=? AND at >= ? AND at < ? AND status IN ('paid','partially_refunded') ORDER BY at DESC").all(account, from, to)
+      .map(r => ({ ...r, items: JSON.parse(r.items) }))
+      .filter(r => !words.length || words.every(w => norm(`${r.order_id} ${r.items.map(i => i.title).join(' ')}`).includes(w)))
+    // Costo de mercadería: unidades × factor de cada publicación en su familia de stock × costo por unidad de la familia.
+    const families = has('listings') ? new Map(q('SELECT l.item, l.variation, l.factor, l.group_id, g.name FROM listings l JOIN groups g ON g.id=l.group_id WHERE l.account=?').all(account)
+      .map(l => [`${l.item}:${l.variation}`, l])) : new Map()
+    const unitCost = new Map(q('SELECT group_id, unit_cost FROM costo_familia').all().map(c => [c.group_id, c.unit_cost]))
+    const tariff = tariffs()
+    const missingZones = new Map()
+    let missingCost = 0
+    const sales = rows.map(r => {
+      const flex = r.logistic === 'self_service'
+      const kind = flex ? 'flex' : r.logistic === 'fulfillment' ? 'full' : r.shipment ? 'dropoff' : 'sin envío'
+      // Flex: lo que cobra Fixy por la zona, menos lo que paga Mercado Libre. Si Mercado Libre todavía no informó la compensación,
+      // se estima: 100 % de su costo de envío debajo del umbral, el porcentaje configurado desde el umbral.
+      let ship = r.ship_seller, fixy = 0, mlPays = 0, zone = null, estimated = false
+      if (flex) {
+        zone = zoneOf(r.city, r.state)
+        // Sin zona elegida no se cuenta ni Fixy ni lo que paga Mercado Libre: un costo a medias daría negativo.
+        // «Fuera de zona»: Fixy no entrega ahí; se cuenta lo que paga Mercado Libre y el gasto «por envío Flex» de Costos.
+        if (!zone) missingZones.set(placeKey(r.city), r.city)
+        else {
+          fixy = tariff[zone] ?? 0
+          // El umbral es por compra (el total de la orden), como el envío gratis de Mercado Libre.
+          mlPays = r.flex_comp || Math.round(r.ship_list * (r.total >= threshold() ? bonus() : 10000) / 10000)
+          estimated = !r.flex_comp
+        }
+        ship = r.ship_seller + fixy - mlPays
+      }
+      let cogs = 0, known = true
+      for (const i of r.items) {
+        const f = families.get(`${i.item}:${i.variation}`)
+        const c = f && unitCost.get(f.group_id)
+        if (c === undefined || c === null) known = false
+        else cogs += i.qty * f.factor * c
+      }
+      if (!known) missingCost++
+      return { ...r, kind, ship, fixy, mlPays, zone, estimated, cogs, known }
+    })
+    const shown = sales.filter(s => !['flex', 'dropoff'].includes(s.kind) || kinds.includes(s.kind))
+    const sum = (list, f) => list.reduce((t, x) => t + f(x), 0)
+    const revenue = sum(sales, s => s.total)
+    const days = Math.max(1, (to - from) / 86400000)
+    const custom = q('SELECT * FROM costos WHERE active=1').all().map(c => {
+      const value = { venta: c.amount * sales.length, unidad: c.amount * sum(sales, s => s.units), mes: Math.round(c.amount * days / 30.4),
+        porcentaje: Math.round(revenue * c.amount / 10000), flex: c.amount * sales.filter(s => s.kind === 'flex').length,
+        dropoff: c.amount * sales.filter(s => s.kind === 'dropoff').length }[c.per] ?? 0
+      return { name: c.name, value }
+    })
+    const fees = { pct: sum(sales, s => s.fee_pct), fixed: sum(sales, s => s.fee_fixed), other: sum(sales, s => s.fee_other) }
+    const taxes = sum(sales, s => s.taxes)
+    // Lo que deja Mercado Libre: lo cobrado menos sus cargos, el envío que cobra, retenciones, más lo que paga por Flex.
+    const shipML = sum(sales, s => s.ship_seller - (s.kind === 'flex' ? s.mlPays : 0))
+    const pocket = revenue - fees.pct - fees.fixed - fees.other - taxes - shipML
+    const fixyTotal = sum(sales, s => s.fixy)
+    const cogs = sum(sales, s => s.cogs)
+    const real = pocket - fixyTotal - cogs - sum(custom, c => c.value)
+    return { sales, shown, revenue, fees, taxes, shipML, pocket, fixyTotal, cogs, custom, real, missingZones, missingCost,
+      pending: q("SELECT COUNT(*) AS n FROM ventas_economia WHERE account=? AND at >= ? AND at < ? AND status IN ('paid','partially_refunded') AND complete=0").get(account, from, to).n }
+  }
+
+  // ---- Períodos: hoy, 7 días, este mes, mes pasado, 30 días o un rango elegido (días de Argentina).
+  const D = 86400000
+  const dayStart = ms => Date.parse(new Date(ms - 3 * 3600000).toISOString().slice(0, 10) + 'T00:00:00-03:00')
+  function period(params) {
+    const today = dayStart(now())
+    const ymd = ms => new Date(ms - 3 * 3600000).toISOString().slice(0, 10)
+    const monthStart = ms => Date.parse(ymd(ms).slice(0, 7) + '-01T00:00:00-03:00')
+    const preset = params.get('periodo') ?? '30'
+    const parsed = s => /^\d{4}-\d{2}-\d{2}$/.test(s ?? '') ? Date.parse(s + 'T00:00:00-03:00') : NaN
+    const custom = [parsed(params.get('desde')), parsed(params.get('hasta'))]
+    if (preset === 'rango' && custom.every(Number.isFinite) && custom[0] <= custom[1]) return { key: 'rango', from: custom[0], to: custom[1] + D, label: `${ymd(custom[0])} a ${ymd(custom[1])}` }
+    if (preset === 'hoy') return { key: 'hoy', from: today, to: now() + 1, label: 'hoy' }
+    if (preset === '7') return { key: '7', from: today - 6 * D, to: now() + 1, label: 'los últimos 7 días' }
+    if (preset === 'mes') return { key: 'mes', from: monthStart(now()), to: now() + 1, label: 'este mes' }
+    if (preset === 'anterior') { const end = monthStart(now()); return { key: 'anterior', from: monthStart(end - 1), to: end, label: 'el mes pasado' } }
+    return { key: '30', from: today - 29 * D, to: now() + 1, label: 'los últimos 30 días' }
+  }
+
+  // ---- Formularios
+  async function route({ method, path, form: f }) {
+    if (method !== 'POST') return null
+    switch (path) {
+      case '/panel/inicio/actualizar': sync(); return { ok: 'Actualizando los datos de Mercado Libre en segundo plano' }
+      case '/panel/inicio/costos': {
+        tx(() => {
+          for (const c of q('SELECT id FROM costos').all()) {
+            const name = String(f.get(`nombre_${c.id}`) ?? '').trim().slice(0, 60)
+            if (!name) { q('DELETE FROM costos WHERE id=?').run(c.id); continue }
+            const per = PER[f.get(`cada_${c.id}`)] ? f.get(`cada_${c.id}`) : 'mes'
+            q('UPDATE costos SET name=?, amount=?, per=?, active=? WHERE id=?').run(name, amountOf(f.get(`monto_${c.id}`)), per, f.get(`activo_${c.id}`) === 'on' ? 1 : 0, c.id)
+          }
+          const name = String(f.get('nombre_nuevo') ?? '').trim().slice(0, 60)
+          if (name) { const per = PER[f.get('cada_nuevo')] ? f.get('cada_nuevo') : 'mes'; q('INSERT INTO costos(name, amount, per) VALUES(?,?,?)').run(name, amountOf(f.get('monto_nuevo')), per) }
+          for (const [k, v] of f) {
+            const id = /^familia_(\d+)$/.exec(k)?.[1]
+            if (!id) continue
+            if (String(v).trim() === '') q('DELETE FROM costo_familia WHERE group_id=?').run(Number(id))
+            else q('INSERT INTO costo_familia VALUES(?,?) ON CONFLICT(group_id) DO UPDATE SET unit_cost=excluded.unit_cost').run(Number(id), amountOf(v))
+          }
+        })
+        return { location: `/panel/inicio?ver=costos&ok=${encodeURIComponent('Costos guardados')}${f.get('cuenta') ? '&cuenta=' + encodeURIComponent(f.get('cuenta')) : ''}` }
+      }
+      case '/panel/inicio/envios': {
+        const t = {}
+        for (const zone of ['CABA', 'GBA 1', 'GBA 2', 'GBA 3']) t[zone] = amountOf(f.get(`tarifa_${zone}`))
+        save('fixy_tarifas', JSON.stringify(t))
+        if (f.get('umbral')) save('flex_umbral', amountOf(f.get('umbral')))
+        if (f.get('bono')) save('flex_bono_bp', amountOf(f.get('bono')))
+        for (const [k, v] of f) {
+          const place = /^zona:(.+)$/.exec(k)?.[1]
+          if (place && ['CABA', 'GBA 1', 'GBA 2', 'GBA 3', 'Fuera de zona'].includes(v)) q('INSERT INTO zonas_fixy VALUES(?,?) ON CONFLICT(place) DO UPDATE SET zone=excluded.zone').run(placeKey(place), v)
+        }
+        return { location: `/panel/inicio?ver=costos&ok=${encodeURIComponent('Envíos guardados')}${f.get('cuenta') ? '&cuenta=' + encodeURIComponent(f.get('cuenta')) : ''}` }
+      }
+    }
+    return null
+  }
+  // Pesos con coma o punto para los centavos; un porcentaje se guarda en centésimos de punto.
+  function amountOf(text) {
+    const clean = String(text ?? '').trim().replace(/\$|\s|%/g, '').replace(/\.(?=\d{3}(\D|$))/g, '').replace(',', '.')
+    if (clean === '') return 0
+    const n = Number(clean)
+    if (!Number.isFinite(n) || n < 0 || n > 1e10) throw new Error(`Monto inválido: ${String(text).slice(0, 20)}`)
+    return Math.round(n * 100)
+  }
+
+  // ---- Página
+  async function page(params, { accounts: all, shown }) {
+    if (!shown) return '<h1>Inicio</h1><p class="caja">Conectá una cuenta de Mercado Libre en Ajustes.</p>'
+    if (!progress.at && !progress.running) sync()
+    const view = ['envios', 'ganancia', 'costos'].includes(params.get('ver')) ? params.get('ver') : 'resumen'
+    const p = period(params)
+    const kinds = ['flex', 'dropoff'].filter(k => params.get('log') ? params.getAll('log').includes(k) : true)
+    const e = economics(shown.id, p.from, p.to, { search: params.get('q') ?? '', kinds })
+    const before = economics(shown.id, p.from - (p.to - p.from), p.from)
+    const keep = (extra = {}) => {
+      const u = new URLSearchParams(params)
+      for (const k of ['ok', 'error']) u.delete(k)
+      for (const [k, v] of Object.entries(extra)) v === null ? u.delete(k) : u.set(k, v)
+      u.set('cuenta', shown.id)
+      return '/panel/inicio?' + u
+    }
+    const hidden = (name, value) => `<input type="hidden" name="${name}" value="${esc(value)}">`
+    const change = (c, b) => !b ? '' : `<span class="ini-cambio ${c >= b ? 'sube' : 'baja'}">${c >= b ? '▲' : '▼'} ${Math.round(Math.abs(c - b) / Math.abs(b) * 100)} %</span>`
+    const tabs = [['resumen', 'Resumen'], ['envios', 'Envíos'], ['ganancia', 'Ganancia'], ['costos', 'Costos']]
+    const periods = [['hoy', 'Hoy'], ['7', '7 días'], ['30', '30 días'], ['mes', 'Este mes'], ['anterior', 'Mes pasado']]
+    const status = progress.running ? `Actualizando ventas: ${progress.done} de ${progress.total}` : progress.at ? `Datos de Mercado Libre al ${date(progress.at)}` : 'Leyendo ventas de Mercado Libre…'
+    const head = `<style>${CSS}</style><h1>Inicio</h1>
+<div class="ini-barra">
+  <nav class="ini-vistas" aria-label="Apartados">${tabs.map(([k, t]) => `<a data-swap href="${esc(keep({ ver: k }))}" ${view === k ? 'aria-current="page"' : ''}>${t}</a>`).join('')}</nav>
+  ${view === 'costos' ? '' : `<form method="get" action="/panel/inicio" class="ini-periodo">${hidden('cuenta', shown.id)}${hidden('ver', view)}
+    <select name="periodo" aria-label="Período" onchange="this.form.desde.hidden=this.form.hasta.hidden=this.value!=='rango'">${[...periods, ['rango', 'Elegir fechas…']].map(([k, t]) => `<option value="${k}" ${p.key === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <input type="date" name="desde" aria-label="Desde" value="${esc(params.get('desde') ?? '')}" ${p.key === 'rango' ? '' : 'hidden'}><input type="date" name="hasta" aria-label="Hasta" value="${esc(params.get('hasta') ?? '')}" ${p.key === 'rango' ? '' : 'hidden'}>
+    <button class="secundario">Ver</button></form>`}
+</div>
+<div class="ini-estado">${esc(status)}${e.pending ? ` · ${e.pending} venta(s) todavía sin el detalle de cargos` : ''} <form method="post" action="/panel/inicio/actualizar" class="ini-en-linea">${hidden('cuenta', shown.id)}<button class="secundario">Actualizar</button></form></div>`
+
+    if (view === 'resumen') {
+      // Lo de stock (familias, ventas descontadas) sólo si está el bloque de stock.
+      const groups = has('groups') ? q('SELECT * FROM groups WHERE account=? ORDER BY name').all(shown.id) : []
+      const recent = has('sales') ? q('SELECT group_id, units, at, returned FROM sales WHERE account=? AND at >= ?').all(shown.id, dayStart(now()) - 14 * D) : []
+      const coverage = groups.map(g => {
+        const perDay = recent.filter(x => !x.returned && x.group_id === g.id).reduce((t, x) => t + x.units, 0) / 14
+        return { ...g, days: perDay ? g.stock / perDay : null }
+      })
+      const byDay = Array.from({ length: 14 }, (_, i) => { const d = dayStart(now()) - (13 - i) * D; return { d, v: e.sales.concat(before.sales).filter(s => s.at >= d && s.at < d + D).reduce((t, s) => t + s.total, 0) } })
+      const top = Math.max(1, ...byDay.map(x => x.v))
+      const warnings = [
+        ...all.filter(a => a.problem).map(a => `<b>${esc(a.name)}</b> perdió la conexión con Mercado Libre: reconectala en Ajustes.`),
+        ...coverage.filter(g => g.loaded_at && !g.stock).map(g => `<b>${esc(g.name)}</b> está en 0: sus publicaciones están pausadas.`),
+        ...coverage.filter(g => g.stock && g.alert_below && g.stock <= g.alert_below).map(g => `<b>${esc(g.name)}</b>: quedan ${g.stock}, por debajo de tu aviso (${g.alert_below}).`),
+        ...coverage.filter(g => g.stock && g.days !== null && g.days < 3 && !(g.alert_below && g.stock <= g.alert_below)).map(g => `<b>${esc(g.name)}</b> alcanza para ~${Math.max(1, Math.round(g.days))} día(s).`),
+        ...(e.missingCost ? [`${e.missingCost} venta(s) sin costo de mercadería: cargalo en <a data-swap href="${esc(keep({ ver: 'costos' }))}">Costos</a> para ver la ganancia real.`] : []),
+        ...(e.missingZones.size ? [`${e.missingZones.size} localidad(es) Flex sin zona de Fixy: elegila una vez en <a data-swap href="${esc(keep({ ver: 'costos' }))}">Costos</a>.`] : []),
+        ...(setting('correo_error', '') ? [`El último correo no salió: ${esc(setting('correo_error', ''))}`] : []),
+      ]
+      return head + `
+<section class="ini-cifras" aria-label="Resumen de ${esc(p.label)}">
+  <div><span>Ventas</span><b>${e.sales.length}</b>${change(e.sales.length, before.sales.length)}</div>
+  <div><span>Facturado</span><b>${money(e.revenue)}</b>${change(e.revenue, before.revenue)}</div>
+  <div><span>Te deja Mercado Libre</span><b>${money(e.pocket)}</b><small>${pct(e.pocket, e.revenue)} de lo facturado</small></div>
+  <div class="ini-real"><span>Ganancia real</span><b>${money(e.real)}</b><small>después de todos los gastos</small></div>
+</section>
+<p class="ini-nota">Comparado con el período anterior del mismo largo. ${esc(p.label[0].toUpperCase() + p.label.slice(1))}.</p>
+<div class="ini-dos">
+  <section class="ini-panel"><h2>Facturado por día</h2>
+    <div class="ini-barras" role="img" aria-label="Facturado por día, últimos 14 días">${byDay.map(x => `<i style="--h:${(x.v / top).toFixed(3)}" title="${dayMonth.format(x.d)}: ${money(x.v)}"></i>`).join('')}</div>
+    <div class="ini-ejes"><small>${dayMonth.format(byDay[0].d)}</small><small>hoy</small></div></section>
+  <section class="ini-panel"><h2>Para saber</h2>${warnings.length ? `<ul class="ini-lista">${warnings.map(w => `<li>${w}</li>`).join('')}</ul>` : '<p class="ini-bien">Todo en orden.</p>'}</section>
+</div>
+${coverage.length ? `<section class="ini-panel"><h2>Stock por familia</h2><div class="ini-familias">${coverage.map(g => `<a href="/panel/stock?cuenta=${esc(shown.id)}#fam-${g.id}">
+  <span>${esc(g.name)}</span><b>${g.stock}</b><small>${g.days === null ? 'sin ventas en 14 días' : g.days >= 60 ? 'más de 2 meses' : `~${Math.max(1, Math.round(g.days))} día(s)`}</small></a>`).join('')}</div></section>` : ''}`
+    }
+
+    if (view === 'envios') {
+      const group = ['dia', 'semana', 'mes'].includes(params.get('agrupar')) ? params.get('agrupar') : 'dia'
+      const bucket = ms => {
+        const d = new Date(ms - 3 * 3600000)
+        if (group === 'mes') return d.toISOString().slice(0, 7)
+        if (group === 'semana') { const monday = dayStart(ms) - ((d.getUTCDay() + 6) % 7) * D; return 'semana del ' + dayMonth.format(monday) }
+        return dayMonth.format(ms)
+      }
+      const list = e.shown.filter(s => s.kind === 'flex' || s.kind === 'dropoff')
+      const groups = new Map()
+      for (const s of list) {
+        const k = bucket(s.at), g = groups.get(k) ?? { n: 0, ml: 0, fixy: 0, pays: 0, real: 0 }
+        g.n++; g.ml += s.ship_seller; g.fixy += s.fixy; g.pays += s.mlPays; g.real += s.ship
+        groups.set(k, g)
+      }
+      const total = list.reduce((t, s) => t + s.ship, 0)
+      const flex = list.filter(s => s.kind === 'flex'), drop = list.filter(s => s.kind === 'dropoff')
+      return head + `
+<form method="get" action="/panel/inicio" class="ini-filtros" role="search">${hidden('cuenta', shown.id)}${hidden('ver', 'envios')}${hidden('periodo', p.key)}${params.get('desde') ? hidden('desde', params.get('desde')) : ''}${params.get('hasta') ? hidden('hasta', params.get('hasta')) : ''}
+  <label class="ini-buscar">Buscar<input name="q" value="${esc(params.get('q') ?? '')}" placeholder="producto o número de venta" autocomplete="off"></label>
+  <label class="check"><input type="checkbox" name="log" value="flex" ${kinds.includes('flex') ? 'checked' : ''}> Flex</label>
+  <label class="check"><input type="checkbox" name="log" value="dropoff" ${kinds.includes('dropoff') ? 'checked' : ''}> Drop-off</label>
+  <label>Agrupar<select name="agrupar">${[['dia', 'por día'], ['semana', 'por semana'], ['mes', 'por mes']].map(([k, t]) => `<option value="${k}" ${group === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+  <button class="secundario">Filtrar</button></form>
+<section class="ini-cifras">
+  <div class="ini-real"><span>Gastado en envíos</span><b>${money(total)}</b><small>${list.length} envío(s) · ${esc(p.label)}</small></div>
+  <div><span>Flex</span><b>${money(flex.reduce((t, s) => t + s.ship, 0))}</b><small>${flex.length} envío(s)${flex.some(s => s.estimated) ? ' · compensación estimada en algunos' : ''}</small></div>
+  <div><span>Drop-off</span><b>${money(drop.reduce((t, s) => t + s.ship, 0))}</b><small>${drop.length} envío(s)</small></div>
+  <div><span>Promedio por envío</span><b>${money(list.length ? total / list.length : 0)}</b><small>${pct(total, e.revenue)} de lo facturado</small></div>
+</section>
+<section class="ini-panel"><h2>Por ${{ dia: 'día', semana: 'semana', mes: 'mes' }[group]}</h2><div class="tabla"><table><tr><th>Período</th><th>Envíos</th><th>Cobra Mercado Libre</th><th>Cobra Fixy</th><th>Paga Mercado Libre</th><th>Costo real</th></tr>
+${[...groups].map(([k, g]) => `<tr><td>${esc(k)}</td><td>${g.n}</td><td>${money(g.ml)}</td><td>${money(g.fixy)}</td><td>${money(g.pays)}</td><td><b>${money(g.real)}</b></td></tr>`).join('') || '<tr><td colspan="6">Sin envíos en este período.</td></tr>'}</table></div></section>
+<details class="ini-panel" id="ini-detalle"><summary><h2>Cada envío</h2></summary><div class="tabla"><table><tr><th>Fecha</th><th>Venta</th><th>Tipo</th><th>Cálculo</th><th>Costo real</th></tr>
+${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[0]?.title ?? '')}<small>${esc(s.order_id)} · ${money(s.total)}</small></td>
+  <td>${s.kind === 'flex' ? `Flex<small>${esc(s.zone ?? 'zona sin elegir')} · ${esc(s.city)}</small>` : 'Drop-off'}</td>
+  <td><small>${s.kind === 'flex' ? `Fixy ${money(s.fixy)} − Mercado Libre ${money(s.mlPays)}${s.estimated ? ' (estimado)' : ''}${s.ship_seller ? ` + cargo ${money(s.ship_seller)}` : ''}` : `Mercado Libre cobra ${money(s.ship_seller)} (lista ${money(s.ship_list)})`}</small></td>
+  <td><b>${money(s.ship)}</b></td></tr>`).join('') || '<tr><td colspan="5">Sin envíos.</td></tr>'}</table></div></details>`
+    }
+
+    if (view === 'ganancia') {
+      const mode = params.get('modo') === 'bolsillo' ? 'bolsillo' : 'real'
+      const parts = mode === 'bolsillo'
+        ? [['Comisión de Mercado Libre', e.fees.pct], ['Cargo fijo por unidad', e.fees.fixed], ['Otros cargos de Mercado Libre', e.fees.other], ['Envíos (Mercado Libre)', e.shipML], ['Retenciones', e.taxes], ['Te queda', e.pocket]]
+        : [['Comisión de Mercado Libre', e.fees.pct], ['Cargo fijo por unidad', e.fees.fixed], ['Otros cargos de Mercado Libre', e.fees.other], ['Envíos (Mercado Libre y Fixy)', e.shipML + e.fixyTotal],
+          ['Retenciones', e.taxes], ['Mercadería', e.cogs], ...e.custom.filter(c => c.value).map(c => [c.name, c.value]), ['Ganancia real', e.real]]
+      // Con pérdida, los gastos superan lo facturado: la torta se reparte sobre el total de gastos para cerrar el círculo.
+      const total = Math.max(1, e.revenue, parts.reduce((t, [, v]) => t + Math.max(0, v), 0))
+      const palette = ['#c2703d', '#d9a066', '#8f6a4a', '#6f8f8a', '#9b8fb0', '#b5838d', '#7a9e7e', '#c9b458', '#8aa1b1', '#a57c52', '#6d7f99', '#b39a7c']
+      let angle = 0
+      const slices = parts.filter(([, v]) => v > 0).map(([name, v], i) => {
+        const last = name === 'Te queda' || name === 'Ganancia real'
+        const color = last ? 'var(--bien)' : palette[i % palette.length]
+        const from = angle; angle += v / total * 360
+        return { name, v, color, from, to: angle, last }
+      })
+      const loss = parts.at(-1)[1] < 0
+      return head + `
+<div class="ini-modo" role="group" aria-label="Qué ganancia ver">
+  <a data-swap href="${esc(keep({ modo: 'bolsillo' }))}" ${mode === 'bolsillo' ? 'aria-current="page"' : ''}>Lo que deja Mercado Libre</a>
+  <a data-swap href="${esc(keep({ modo: null }))}" ${mode === 'real' ? 'aria-current="page"' : ''}>Ganancia real</a>
+</div>
+<p class="ini-nota">${mode === 'bolsillo' ? 'Lo facturado menos lo que descuenta Mercado Libre: comisión, cargo fijo, envío y retenciones. Es lo que te deposita.' : 'Después de pagar todo lo del negocio: Mercado Libre, Fixy, mercadería y los gastos de Costos. No descuenta ocio ni inversiones: eso sale de acá.'}</p>
+<div class="ini-torta-zona">
+  <div class="ini-torta" role="img" aria-label="Reparto de lo facturado" style="background:conic-gradient(${slices.map(s => `${s.color} ${s.from.toFixed(2)}deg ${s.to.toFixed(2)}deg`).join(',') || 'var(--linea) 0deg 360deg'}${angle < 360 ? `,var(--linea) ${angle.toFixed(2)}deg 360deg` : ''})">
+    <div><small>${mode === 'bolsillo' ? 'Te queda' : loss ? 'Pérdida' : 'Ganancia real'}</small><b class="${loss ? 'aviso' : ''}">${money(parts.at(-1)[1])}</b><small>${pct(parts.at(-1)[1], e.revenue)} de ${money(e.revenue)}</small></div>
+  </div>
+  <div class="tabla"><table class="ini-leyenda"><tr><th>Concepto</th><th>Monto</th><th>De lo facturado</th></tr>
+  <tr><td>Facturado</td><td><b>${money(e.revenue)}</b></td><td>100 %</td></tr>
+  ${parts.filter(([, v], i) => v || i === parts.length - 1).map(([name, v], i, shown) => { const s = slices.find(x => x.name === name); return `<tr class="${i === shown.length - 1 ? 'ini-total' : ''}"><td><i style="background:${s?.color ?? 'transparent'}"></i>${esc(name)}</td><td>${i === shown.length - 1 ? '' : '−'}${money(v)}</td><td>${pct(v, e.revenue)}</td></tr>` }).join('')}
+  </table></div>
+</div>
+${e.missingCost || e.missingZones.size || e.pending ? `<p class="ini-nota aviso">${[e.missingCost ? `${e.missingCost} venta(s) sin costo de mercadería` : '', e.missingZones.size ? `${e.missingZones.size} localidad(es) Flex sin zona` : '', e.pending ? `${e.pending} venta(s) sin el detalle de cargos todavía` : ''].filter(Boolean).join(' · ')}: el resultado puede ser mayor al real. <a data-swap href="${esc(keep({ ver: 'costos' }))}">Completar en Costos</a></p>` : ''}`
+    }
+
+    // Costos: todo lo editable del cálculo.
+    const families = has('groups') ? q('SELECT g.id, g.name, c.unit_cost FROM groups g LEFT JOIN costo_familia c ON c.group_id=g.id WHERE g.account=? ORDER BY g.name').all(shown.id) : []
+    const t = tariffs()
+    const unknown = [...economics(shown.id, now() - 60 * D, now() + 1).missingZones.values()]
+    const input = (name, cents, ph = '') => `<input name="${name}" inputmode="decimal" value="${cents ? (cents / 100).toLocaleString('es-AR', { maximumFractionDigits: 2 }) : ''}" placeholder="${ph}">`
+    return head + `
+<form method="post" action="/panel/inicio/costos">${hidden('cuenta', shown.id)}
+<section class="ini-panel"><h2>Costo de la mercadería</h2><p class="ini-nota">Lo que te cuesta una unidad de cada familia (el padre ×1). Un hijo ×4 cuenta cuatro unidades.</p>
+${families.length ? `<div class="tabla"><table><tr><th>Familia</th><th>Costo por unidad</th></tr>${families.map(g => `<tr><td>${esc(g.name)}</td><td>${input('familia_' + g.id, g.unit_cost, 'sin cargar')}</td></tr>`).join('')}</table></div>` : '<p>Armá tus familias en Stock dinámico para cargar el costo de cada producto.</p>'}</section>
+<section class="ini-panel"><h2>Gastos del negocio</h2><p class="ini-nota">Se reparten en el período elegido. Un gasto mensual cuenta la parte de los días que mirás. Dejá el nombre vacío para borrarlo.</p>
+<div class="tabla"><table><tr><th>Gasto</th><th>Monto</th><th>Cada</th><th>Usar</th></tr>
+${q('SELECT * FROM costos ORDER BY id').all().map(c => `<tr><td><input name="nombre_${c.id}" value="${esc(c.name)}" maxlength="60"></td><td>${input('monto_' + c.id, c.amount, '0')}</td>
+  <td><select name="cada_${c.id}">${Object.entries(PER).map(([k, v]) => `<option value="${k}" ${c.per === k ? 'selected' : ''}>${v}</option>`).join('')}</select></td>
+  <td><label class="check"><input type="checkbox" name="activo_${c.id}" ${c.active ? 'checked' : ''}> sí</label></td></tr>`).join('')}
+<tr><td><input name="nombre_nuevo" placeholder="Nuevo gasto (por ejemplo, alquiler)" maxlength="60"></td><td>${input('monto_nuevo', 0, '0')}</td>
+  <td><select name="cada_nuevo">${Object.entries(PER).map(([k, v]) => `<option value="${k}" ${k === 'mes' ? 'selected' : ''}>${v}</option>`).join('')}</select></td><td></td></tr></table></div>
+<button>Guardar costos</button></section></form>
+<form method="post" action="/panel/inicio/envios">${hidden('cuenta', shown.id)}
+<section class="ini-panel"><h2>Envíos Flex con Fixy</h2><p class="ini-nota">Lo que cobra Fixy por un envío Flex en cada zona, con IVA. Mercado Libre paga su parte: el 100 % de su costo de envío debajo del umbral y el porcentaje indicado desde el umbral. Cuando Mercado Libre informa lo que pagó, se usa ese número.</p>
+<div class="ini-tarifas">${['CABA', 'GBA 1', 'GBA 2', 'GBA 3'].map(z => `<label>${z}${input('tarifa_' + z, t[z])}</label>`).join('')}
+  <label>Umbral de Mercado Libre${input('umbral', threshold())}</label><label>Paga desde el umbral (%)${input('bono', bonus())}</label></div>
+${unknown.length ? `<h3>Localidades sin zona</h3><p class="ini-nota">Elegí la zona de Fixy una sola vez; queda guardada.</p><div class="ini-tarifas">${unknown.map(c => `<label>${esc(c || 'sin localidad')}<select name="zona:${esc(c)}"><option value="">elegir…</option>${['CABA', 'GBA 1', 'GBA 2', 'GBA 3', 'Fuera de zona'].map(z => `<option>${z}</option>`).join('')}</select></label>`).join('')}</div>` : ''}
+<button>Guardar envíos</button></section></form>`
+  }
+
+  return {
+    id: 'inicio', title: 'Inicio', page, route,
+    start() { sync().then(every) },
+    stop() { stopped = true; clearTimeout(timer) },
+    // Para las pruebas.
+    sync, economics, period,
+  }
+}
+
+const CSS = `.ini-barra{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin:8px 0}
+.ini-vistas,.ini-modo{display:inline-flex;border:1px solid var(--linea);border-radius:10px;overflow:hidden;background:var(--papel)}
+.ini-vistas a,.ini-modo a{padding:9px 16px;color:var(--suave);text-decoration:none;font-size:14px;transition:background .15s,color .15s}
+.ini-vistas a:hover,.ini-modo a:hover{color:var(--tinta)}.ini-vistas a[aria-current],.ini-modo a[aria-current]{background:var(--acento);color:#fff}
+.ini-vistas a:focus-visible,.ini-modo a:focus-visible{outline:2px solid var(--acento);outline-offset:-2px}
+.ini-periodo{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0}.ini-periodo select,.ini-periodo input{min-height:38px}
+.ini-estado{color:var(--suave);font-size:13px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0 12px}.ini-en-linea{display:inline;margin:0}
+.ini-estado button{padding:2px 10px;font-size:13px}
+.ini-cifras{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;background:none;border:0;padding:0;margin:12px 0}
+.ini-cifras>div{background:var(--papel);border:1px solid var(--linea);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:2px}
+.ini-cifras span{font-size:13px;color:var(--suave)}.ini-cifras b{font-size:28px;line-height:1.15;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.ini-cifras small{font-size:12px;color:var(--suave)}.ini-cifras .ini-real b{color:var(--acento)}
+.ini-cambio{font-size:12px;align-self:flex-start;padding:1px 8px;border-radius:99px;background:var(--fondo)}.ini-cambio.sube{color:var(--bien)}.ini-cambio.baja{color:var(--alerta)}
+.ini-nota{color:var(--suave);font-size:13px;margin:6px 0 10px;max-width:72ch}.ini-nota.aviso{color:var(--alerta)}
+.ini-dos{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.ini-panel{background:var(--papel);border:1px solid var(--linea);border-radius:12px;padding:16px;margin:12px 0}.ini-panel h2{margin:0 0 10px;font-size:16px}
+details.ini-panel summary h2{margin:0}
+.ini-barras{display:flex;align-items:flex-end;gap:4px;height:120px}
+.ini-barras i{flex:1;height:max(2px,calc(var(--h)*100%));background:color-mix(in srgb,var(--acento) 70%,var(--linea));border-radius:3px 3px 0 0;transition:filter .15s}
+.ini-barras i:hover{filter:brightness(1.15)}.ini-ejes{display:flex;justify-content:space-between;color:var(--suave)}
+.ini-lista{margin:0;padding-left:18px}.ini-lista li{margin:4px 0}.ini-bien{color:var(--bien)}
+.ini-familias{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}
+.ini-familias a{display:flex;flex-direction:column;padding:10px 12px;border:1px solid var(--linea);border-radius:10px;color:var(--tinta);text-decoration:none;transition:border-color .15s}
+.ini-familias a:hover{border-color:var(--acento)}.ini-familias span{font-size:13px;color:var(--suave);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ini-familias b{font-size:22px;font-variant-numeric:tabular-nums}.ini-familias small{color:var(--suave);font-size:12px}
+.ini-filtros{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:end;margin:8px 0}.ini-buscar{flex:1 1 240px}
+.ini-modo{margin:8px 0}
+.ini-torta-zona{display:grid;grid-template-columns:minmax(220px,300px) minmax(0,1fr);gap:24px;align-items:center}
+.ini-torta{aspect-ratio:1;border-radius:50%;display:grid;place-items:center;box-shadow:0 1px 0 var(--linea)}
+.ini-torta>div{width:62%;aspect-ratio:1;border-radius:50%;background:var(--fondo);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:2px;padding:8px}
+.ini-torta b{font-size:24px;font-variant-numeric:tabular-nums}.ini-torta small{font-size:12px;color:var(--suave)}
+.ini-leyenda td:first-child{display:flex;align-items:center;gap:8px}.ini-leyenda i{width:12px;height:12px;border-radius:3px;flex:none}
+.ini-leyenda td:nth-child(2),.ini-leyenda td:nth-child(3){font-variant-numeric:tabular-nums;white-space:nowrap}.ini-total td{font-weight:700;border-top:2px solid var(--linea)}
+.ini-tarifas{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:8px 0}
+.ini-panel h3{font-size:14px;margin:14px 0 4px}
+@media (max-width:720px){.ini-torta-zona{grid-template-columns:1fr}.ini-torta{max-width:260px;margin:0 auto}.ini-cifras b{font-size:24px}.ini-vistas{width:100%}.ini-vistas a{flex:1;text-align:center;padding:9px 6px}
+  .ini-leyenda td:first-child{display:flex}}`
