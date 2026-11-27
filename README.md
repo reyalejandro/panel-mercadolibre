@@ -11,7 +11,7 @@ Cada sección es un **bloque**: una carpeta con un `bloque.mjs` dentro de un rep
 
 Tareas y avances: [proyecto Panel Mercado Libre](https://github.com/users/reyalejandro/projects/3).
 
-Node 24, **sin dependencias** (`node:http`, `node:sqlite`, `node:crypto`, `node:tls`). Funciona igual en una PC y en un servidor.
+Node 26, **sin dependencias** (`node:http`, `node:sqlite`, `node:crypto`, `node:tls`). Funciona igual en una PC y en un servidor.
 
 | Bloque | Qué hace |
 |---|---|

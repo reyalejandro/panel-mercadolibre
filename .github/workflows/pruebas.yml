@@ -1,0 +1,36 @@
+name: Pruebas
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Las pruebas corren con el Node de la imagen del Dockerfile: así un PR de la imagen prueba esa versión.
+      - run: docker build -t panel .
+      - run: docker run --rm --user root -v "$PWD:/src" -w /src --entrypoint node panel --test
+
+  # Integra el PR de Dependabot sólo si `pruebas` pasó. No despliega: el VPS se actualiza con enviar-al-vps.ps1.
+  fusionar:
+    needs: pruebas
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - run: gh pr merge --squash --delete-branch "$PR"
+        env:
+          PR: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}

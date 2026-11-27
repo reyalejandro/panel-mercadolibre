@@ -1,0 +1,10 @@
+version: 2
+# Diario a las 03:00 de Argentina, sin espera y con versiones mayores (27/11). El panel no tiene dependencias npm:
+# sólo se actualizan la imagen node:*-alpine y las acciones. Cada PR corre «Pruebas» y, si pasa, `fusionar` lo integra.
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule: {interval: daily, time: '03:00', timezone: America/Argentina/Buenos_Aires}
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: daily, time: '03:00', timezone: America/Argentina/Buenos_Aires}
