@@ -16,7 +16,7 @@ Node 24, **sin dependencias** (`node:http`, `node:sqlite`, `node:crypto`, `node:
 | Bloque | Qué hace |
 |---|---|
 | [Inicio](bloques/inicio/) | Resumen del negocio, lo que costó cada envío (Flex con la tarifa del transporte y drop-off), lo que deja Mercado Libre y la **ganancia real** después de todos los gastos, con gráfico de torta y costos editables |
-| [Stock dinámico](bloques/stock/) | Cada venta baja el stock de su familia de publicaciones (padre ×1, hijos ×N); las devoluciones vuelven solas al llegar al depósito |
+| [Stock dinámico](bloques/stock/) | Cada venta baja el stock de su familia de publicaciones (padre ×1, hijos ×N); las devoluciones vuelven solas al llegar al depósito. Con `FIXY_API_TOKEN`, lo que entra al depósito de Fixy (por el SKU del padre) se suma solo |
 | [Precios dinámicos](bloques/precios/) | Iguala la ganancia entre las opciones de compra de un producto, a mano o automático |
 | [Etiquetas](bloques/etiquetas/) | Envíos para imprimir, etiquetas oficiales acomodadas en A4, desde la PC o el celular |
 

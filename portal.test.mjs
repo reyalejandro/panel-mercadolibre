@@ -334,6 +334,44 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     assert.ok(logs.some(l => /venta 111 · devolución recibida · .* \+1 u/.test(l)))
     assert.match(await failed(panel('/panel/stock/devolucion', { cuenta: '7', venta: '111' })), /error=Esa devolución ya se sumó/)
 
+    // Fixy: sólo las subidas del SKU del padre suman a la familia; la primera lectura marca desde dónde contar,
+    // las bajas (despachos) no se copian y las devoluciones de una familia con Fixy las suma Fixy al ingresarlas.
+    const fixy = { stock: 50 }
+    fixy.server = createServer(async (req, res) => {
+      let body = ''
+      for await (const c of req) body += c
+      const { api_token, skus } = JSON.parse(body)
+      assert.equal(api_token, 'token-fixy')
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ status: 'ok',
+        data: skus.includes('SKU-MAX') ? [{ articulo_sku: 'SKU-MAX', stock_actual: fixy.stock, stock_total: fixy.stock }] : [] }))
+    })
+    Object.assign(process.env, { FIXY_API_TOKEN: 'token-fixy', FIXY_API_URL: `http://127.0.0.1:${await listen(fixy.server)}` })
+    try {
+      ml.items.MLA1.seller_custom_field = 'SKU-MAX'
+      const before = stockOf()
+      await service.blocks.get('stock').round()
+      assert.equal(stockOf(), before, 'primera lectura: sólo marca')
+      assert.match(await (await panel('/panel/stock')).text(), /Fixy SKU-MAX: 50/)
+      fixy.stock = 30
+      await service.blocks.get('stock').round()
+      assert.equal(stockOf(), before, 'los despachos no se copian')
+      fixy.stock = 42
+      await service.blocks.get('stock').round()
+      assert.equal(stockOf(), before + 12)
+      assert.deepEqual([ml.items.MLA2.available_quantity, ml.items.MLA3.available_quantity], [Math.floor((before + 12) / 2), Math.floor((before + 12) / 4)], 'los hijos también')
+      assert.ok(logs.some(l => /Fixy · SKU-MAX · ingreso \+12/.test(l)))
+      ml.orders[112] = { ...ml.orders[100], id: 112, status: 'paid', shipping: { id: 912 }, date_closed: new Date(clock).toISOString(), order_items: [{ item: { id: 'MLA1' }, quantity: 1 }] }
+      await hook(sale(112)); await service.idle()
+      ml.orders[112].status = 'cancelled'; ml.shipments[912] = 'shipped'
+      await hook(sale(112)); await service.idle()
+      assert.match(await failed(panel('/panel/stock/devolucion', { cuenta: '7', venta: '112' })), /lo suma Fixy/)
+      assert.equal(stockOf(), before + 11, 'la devolución no se suma dos veces')
+      await panel('/panel/stock/resumen', { cuenta: '7', disp_1: String(before) }); await service.idle()
+    } finally {
+      delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_URL
+      fixy.server.close()
+    }
+
     // Importar el archivo del editor: todo o nada, y los avisos quedan con stock ÷ factor.
     const report = { consultado: Math.floor(clock / 1000) - 60, grupos: [{ grupo: 'Importado', packs_disponibles: 21, vinculos: [{ aviso: 'MLA5', variante: null, factor: 2 }] }] }
     const bad = { grupos: [...report.grupos, { grupo: 'Roto', packs_disponibles: 1, vinculos: [{ aviso: 'x', factor: 1 }] }] }
