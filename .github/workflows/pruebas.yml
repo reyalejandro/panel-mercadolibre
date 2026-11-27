@@ -20,7 +20,10 @@ jobs:
       - run: docker build -t panel .
       - run: docker run --rm --user root -v "$PWD:/src" -w /src --entrypoint node panel --test
 
-  # Integra el PR de Dependabot sólo si `pruebas` pasó. No despliega: el VPS se actualiza con enviar-al-vps.ps1.
+  # Dependabot (27/11): integra su PR sólo si `pruebas` pasó y es un parche, una menor o un digest de imagen estable.
+  # Las mayores y las prerelease (beta, rc, snapshot, dev) quedan como PR para probarlas con el laboratorio.
+  # GitHub Free no da protección de rama ni auto-merge nativo en repos privados: este `needs` cumple ese papel.
+  # El merge con GITHUB_TOKEN no dispara otros workflows ni despliega.
   fusionar:
     needs: pruebas
     if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
@@ -30,7 +33,16 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - run: gh pr merge --squash --delete-branch "$PR"
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - if: steps.meta.outputs.update-type != 'version-update:semver-major'
+        run: |
+          if echo "${DEPENDENCIAS:-null}" | jq -e 'type == "array" and length > 0 and all(.[]; (.newVersion // "") | test("-(alpha|beta|rc|snapshot|dev|next|canary|preview|pre)"; "i") | not)' >/dev/null; then
+            gh pr merge --squash --delete-branch "$PR"
+          else
+            echo "Prerelease o sin datos de la actualización: queda como PR para revisar."
+          fi
         env:
+          DEPENDENCIAS: ${{ steps.meta.outputs.updated-dependencies-json }}
           PR: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ github.token }}
