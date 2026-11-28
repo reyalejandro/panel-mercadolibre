@@ -35,14 +35,16 @@ jobs:
     steps:
       - id: meta
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-      - if: steps.meta.outputs.update-type != 'version-update:semver-major'
-        run: |
-          if echo "${DEPENDENCIAS:-null}" | jq -e 'type == "array" and length > 0 and all(.[]; (.newVersion // "") | test("-(alpha|beta|rc|snapshot|dev|next|canary|preview|pre)"; "i") | not)' >/dev/null; then
+      # Mayores y prerelease: se asignan al dueño (GitHub le manda un correo) con las notas de versión en el PR.
+      - run: |
+          if [ "$TIPO" != version-update:semver-major ] && echo "${DEPENDENCIAS:-null}" | jq -e 'type == "array" and length > 0 and all(.[]; (.newVersion // "") | test("-(alpha|beta|rc|snapshot|dev|next|canary|preview|pre)"; "i") | not)' >/dev/null; then
             gh pr merge --squash --delete-branch "$PR"
           else
-            echo "Prerelease o sin datos de la actualización: queda como PR para revisar."
+            gh pr edit "$PR" --add-assignee reyalejandro
+            gh pr comment "$PR" --body "Versión mayor o de prueba: no se integra sola. Arriba están las notas de versión y los cambios; pedí que se pruebe con el laboratorio antes de integrarla."
           fi
         env:
+          TIPO: ${{ steps.meta.outputs.update-type }}
           DEPENDENCIAS: ${{ steps.meta.outputs.updated-dependencies-json }}
           PR: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ github.token }}
