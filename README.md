@@ -16,7 +16,7 @@ Node 26, **sin dependencias** (`node:http`, `node:sqlite`, `node:crypto`, `node:
 | Bloque | Qué hace |
 |---|---|
 | [Inicio](bloques/inicio/) | Resumen del negocio, lo que costó cada envío (Flex con la tarifa del transporte y drop-off), lo que deja Mercado Libre y la **ganancia real** después de todos los gastos, con gráfico de torta y costos editables |
-| [Stock dinámico](bloques/stock/) | Cada venta baja el stock de su familia de publicaciones (padre ×1, hijos ×N); las devoluciones vuelven solas al llegar al depósito. Con `FIXY_API_TOKEN`, lo que entra al depósito de Fixy (por el SKU del padre) se suma solo |
+| [Stock dinámico](bloques/stock/) | Cada venta baja el stock de su familia de publicaciones (padre ×1, hijos ×N); las devoluciones vuelven solas al llegar al depósito. Con un token de Fixy, lo que entra al depósito de Fixy (por el SKU del padre) se suma solo. Una tienda web puede vender del mismo stock (`STOCK_CANAL_KEY`) |
 | [Precios dinámicos](bloques/precios/) | Iguala la ganancia entre las opciones de compra de un producto, a mano o automático |
 | [Etiquetas](bloques/etiquetas/) | Envíos para imprimir, etiquetas oficiales acomodadas en A4, desde la PC o el celular |
 
@@ -94,6 +94,8 @@ Un error lanzado vuelve como aviso. Si el error trae `status`, vuelve como texto
 | `STOCK_CALLBACK_KEY`, `STOCK_SECRET_KEY` | Dos claves hex de 64 caracteres distintas (`openssl rand -hex 32`) |
 | `STOCK_PANEL_PASSWORD` | Contraseña del panel (12 caracteres o más) |
 | `STOCK_EDITOR_KEY` | Opcional: clave hex para que un editor de escritorio pida el token |
+| `STOCK_CANAL_KEY` | Opcional: clave hex para que otro canal (una tienda web) venda del mismo stock por `/canal/stock/…` |
+| `FIXY_API_TOKEN`, `FIXY_API_TOKEN_<cuenta>` | Opcional: token de Fixy para todas las cuentas o para la cuenta de Mercado Libre con ese número |
 | `SMTP_USER`, `SMTP_PASS`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_NAME` | Opcional: casilla para los avisos (SMTP con TLS directo en el 465) |
 | `BLOQUES` | Opcional: lista JSON de `{ "repo": "cuenta/nombre", "ref": "v1.0.0", "path": "bloques/stock" }` o `{ "dir": "carpeta" }`. Sin ella, los cuatro bloques oficiales de este repo |
 | `BLOQUES_DUENO` | Cuenta de GitHub de la que se aceptan bloques (por defecto `reyalejandro`) |

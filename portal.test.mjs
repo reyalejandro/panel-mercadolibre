@@ -446,6 +446,97 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
   }
 })
 
+// Otro canal (la tienda web) vende del mismo stock: avisa ventas y cancelaciones por pedido y lee el saldo.
+test('canal web: venta y cancelación una sola vez, saldo por SKU y Fixy con el token de cada cuenta', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'canal-'))
+  const ml = fakeMercadoLibre()
+  ml.items.MLA1.seller_custom_field = '1656F-MAX'
+  const logs = []
+  const probe = createServer()
+  const port = await listen(probe)
+  await new Promise(ok => probe.close(ok))
+  const base = `http://127.0.0.1:${port}`
+  const service = await portal({
+    database: join(dir, 'stock.db'), publicUrl: base, appId: '555', clientSecret: 'secreto', callbackKey: 'c'.repeat(64),
+    panelPassword: 'contraseña-de-prueba', secretKey: 'd'.repeat(64), channelKey: 'f'.repeat(64),
+    api: `http://127.0.0.1:${await listen(ml.server)}`, auth: 'https://auth.example.invalid', log: line => logs.push(line), spacing: 0, blocks: localBlocks, restart: () => {},
+  })
+  await new Promise(ok => service.server.listen(port, '127.0.0.1', ok))
+  const authz = 'Basic ' + Buffer.from('x:contraseña-de-prueba').toString('base64')
+  const panel = (path, fields) => fetch(base + path, fields ? { method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
+    headers: { Authorization: authz, Origin: base, 'Content-Type': 'application/x-www-form-urlencoded' } } : { headers: { Authorization: authz }, redirect: 'manual' })
+  const canal = async (path, payload, key = 'f'.repeat(64)) => {
+    const r = await fetch(base + '/canal/stock/' + path, { method: payload ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: payload && JSON.stringify(payload) })
+    await service.idle()
+    return { status: r.status, body: await r.json().catch(() => null) }
+  }
+  const fixy = { stock: 50, tokens: [] }
+  fixy.server = createServer(async (req, res) => {
+    let body = ''
+    for await (const c of req) body += c
+    const { api_token, skus } = JSON.parse(body)
+    fixy.tokens.push(api_token)
+    // Cada cuenta de Fixy ve sólo sus SKU: con el token de otra cuenta no hay filas.
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ status: 'ok',
+      data: api_token === 'token-masterpet' && skus.includes('1656F-MAX') ? [{ articulo_sku: '1656F-MAX', stock_actual: fixy.stock }] : [] }))
+  })
+  try {
+    const go = new URL((await panel('/panel/conectar')).headers.get('location'))
+    await panel(`/panel/oauth?code=abc&state=${go.searchParams.get('state')}`)
+    await panel('/panel/stock/familia/agregar', [['cuenta', '7'], ['familia', 'nueva'], ['nombre', 'Max'], ['sel', 'MLA1:'], ['f:MLA1:', '1'], ['sel', 'MLA2:'], ['f:MLA2:', '2']])
+    await panel('/panel/stock/resumen', { cuenta: '7', disp_1: '20' })
+    await service.idle()
+    const shown = () => [ml.items.MLA1.available_quantity, ml.items.MLA2.available_quantity]
+    assert.deepEqual(shown(), [20, 10])
+
+    // Sin la clave del canal no se lee ni se descuenta nada.
+    assert.equal((await canal('saldo', null, 'e'.repeat(64))).status, 401)
+    assert.deepEqual((await canal('saldo')).body, { saldos: [{ sku: '1656F-MAX', stock: 20 }], pedidos: [] })
+
+    // Venta web: baja el stock de la familia y los avisos; repetirla no descuenta otra vez. Lo que no tiene familia se ignora.
+    const venta = { pedido: 'order_01', items: [{ sku: '1656F-MAX', unidades: 4 }, { sku: 'SIN-FAMILIA', unidades: 1 }] }
+    assert.deepEqual(await canal('venta', venta), { status: 200, body: { aplicado: true } })
+    assert.deepEqual(shown(), [16, 8])
+    assert.deepEqual(await canal('venta', venta), { status: 200, body: { aplicado: false } })
+    assert.deepEqual(shown(), [16, 8])
+    assert.deepEqual((await canal('saldo')).body, { saldos: [{ sku: '1656F-MAX', stock: 16 }], pedidos: [{ pedido: 'order_01', cancelado: false }] })
+    assert.ok(logs.some(l => /venta web:order_01 .* −4 u · stock 20 → 16/.test(l)))
+    assert.match(await (await panel('/panel/stock')).text(), /web:order_01/)
+    assert.equal((await canal('venta', { pedido: 'x y', items: [] })).status, 400)
+    assert.equal((await canal('venta', { pedido: 'order_02', items: [{ sku: '1656F-MAX', unidades: -1 }] })).status, 400)
+
+    // Cancelación antes de despachar: vuelve una sola vez. Una venta repetida después de cancelar no descuenta.
+    assert.deepEqual(await canal('cancelacion', { pedido: 'order_01' }), { status: 200, body: { aplicado: true } })
+    assert.deepEqual(shown(), [20, 10])
+    assert.deepEqual(await canal('cancelacion', { pedido: 'order_01' }), { status: 200, body: { aplicado: false } })
+    // El saldo dice qué pedidos ya tiene anotados: la tienda reenvía sólo lo que falta.
+    assert.deepEqual((await canal('saldo')).body.pedidos, [{ pedido: 'order_01', cancelado: true }])
+    assert.deepEqual(await canal('venta', venta), { status: 200, body: { aplicado: false } })
+    assert.deepEqual(shown(), [20, 10])
+
+    // Fixy con el token de la cuenta (FIXY_API_TOKEN_<cuenta>), no el general: el despacho de una venta web
+    // no descuenta otra vez y lo que entra al depósito suma.
+    Object.assign(process.env, { FIXY_API_TOKEN: 'token-suplify', FIXY_API_TOKEN_7: 'token-masterpet', FIXY_API_URL: `http://127.0.0.1:${await listen(fixy.server)}` })
+    await service.blocks.get('stock').round()
+    assert.deepEqual(fixy.tokens, ['token-masterpet'])
+    await canal('venta', { pedido: 'order_03', items: [{ sku: '1656F-MAX', unidades: 4 }] })
+    assert.deepEqual(shown(), [16, 8])
+    fixy.stock = 46
+    await service.blocks.get('stock').round()
+    assert.deepEqual(shown(), [16, 8], 'el despacho no descuenta otra vez')
+    fixy.stock = 56
+    await service.blocks.get('stock').round()
+    assert.deepEqual(shown(), [26, 13])
+  } finally {
+    delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_TOKEN_7; delete process.env.FIXY_API_URL
+    fixy.server.close()
+    await service.close().catch(() => {})
+    ml.server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('el correo sigue el diálogo SMTP y separa los puntos', async () => {
   const seen = []
   const smtp = createTcp(sock => {

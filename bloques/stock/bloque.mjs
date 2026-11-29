@@ -113,7 +113,9 @@ export default function stock(ctx) {
     return false
   }
   // Familia conectada a Fixy: sus ingresos (también las devoluciones que llegan al depósito) los suma Fixy.
-  const viaFixy = groupId => !!process.env.FIXY_API_TOKEN &&
+  // Cada cuenta lee su propia cuenta de Fixy: FIXY_API_TOKEN_<cuenta>, o FIXY_API_TOKEN para todas.
+  const fixyToken = account => process.env[`FIXY_API_TOKEN_${account}`] || process.env.FIXY_API_TOKEN
+  const viaFixy = groupId => !!fixyToken(groupRow.get(groupId)?.account) &&
     !!q('SELECT 1 FROM listings l JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1').get(groupId)
   async function creditReturn(account, orderId, partial = null) {
     const rows = q('SELECT * FROM sales WHERE account=? AND order_id=? AND returned=2').all(account, String(orderId))
@@ -237,29 +239,34 @@ export default function stock(ctx) {
     log(`${g.name} · stock ${g.stock}: correo de stock bajo enviado`)
   }
 
-  // Fixy (FIXY_API_TOKEN): si el depósito informa más unidades del SKU de un padre (×1), la diferencia se suma
+  // Fixy (fixyToken): si el depósito informa más unidades del SKU de un padre (×1), la diferencia se suma
   // a su familia y los avisos se actualizan. Las bajas no se copian: las ventas ya bajan el stock desde Mercado Libre.
   // La primera lectura de cada SKU sólo marca desde dónde contar.
   // ponytail: un ingreso y un despacho en la misma ronda se compensan (suma de menos, nunca de más); medir por
   // movimientos si Fixy los publica.
   async function fixyRound() {
-    const token = process.env.FIXY_API_TOKEN
-    if (!token) return
     const bySku = new Map()
-    for (const r of q("SELECT DISTINCT l.sku, l.group_id FROM listings l JOIN groups g ON g.id=l.group_id WHERE l.factor=1 AND l.sku<>'' AND g.loaded_at>0").all()) {
-      bySku.set(r.sku, [...(bySku.get(r.sku) ?? []), r.group_id])
+    for (const r of parents.all()) bySku.set(r.sku, [...(bySku.get(r.sku) ?? []), r])
+    for (const [sku, rows] of bySku) if (rows.length > 1) { log(`Fixy · ${sku} es padre en varias familias: no se suma`); bySku.delete(sku) }
+    const byToken = new Map()
+    for (const [sku, [r]] of bySku) {
+      const token = fixyToken(r.account)
+      if (token) byToken.set(token, [...(byToken.get(token) ?? []), sku])
     }
-    for (const [sku, ids] of bySku) if (ids.length > 1) { log(`Fixy · ${sku} es padre en varias familias: no se suma`); bySku.delete(sku) }
-    if (!bySku.size) return
+    for (const [token, skus] of byToken) {
+      try { await fixyAccount(token, skus, sku => bySku.get(sku)?.[0]?.group_id) } catch (e) { log(`error · stock de Fixy · ${e.message}`) }
+    }
+  }
+  async function fixyAccount(token, skus, groupOf) {
     // ponytail: hasta 100 SKU por consulta (límite de Fixy); paginar si alguna vez hay más padres.
     const response = await fetch((process.env.FIXY_API_URL || 'https://argentina.fixylogistica.com/api/v2') + '/consultarStock', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(15000),
-      body: JSON.stringify({ api_token: token, skus: [...bySku.keys()].slice(0, 100) }) })
+      body: JSON.stringify({ api_token: token, skus: skus.slice(0, 100) }) })
     const data = await response.json().catch(() => null)
     if (!response.ok || data?.status !== 'ok' || !Array.isArray(data.data)) throw new Error(`Fixy respondió ${response.status}`)
     for (const row of data.data) {
       const sku = String(row?.articulo_sku ?? ''), units = row?.stock_actual
-      const groupId = bySku.get(sku)?.[0]
+      const groupId = skus.includes(sku) && groupOf(sku)
       if (!groupId || !Number.isSafeInteger(units) || units < 0) continue
       const up = tx(() => {
         const seen = q('SELECT seen FROM fixy WHERE sku=?').get(sku)?.seen
@@ -276,13 +283,73 @@ export default function stock(ctx) {
     }
   }
 
+  // SKU de los padres (×1) con stock cargado: el de Fixy, que comparten la tienda web y la cuenta de Mercado Libre.
+  const parents = q("SELECT DISTINCT l.sku, l.group_id, g.account, g.stock FROM listings l JOIN groups g ON g.id=l.group_id WHERE l.factor=1 AND l.sku<>'' AND g.loaded_at>0")
+  // Un SKU padre de una sola familia (si está en varias, no se sabe a cuál descontar).
+  const single = () => {
+    const rows = parents.all()
+    return rows.filter(r => rows.filter(x => x.sku === r.sku).length === 1)
+  }
+
+  // Canal web (/canal/stock/...): la tienda vende del mismo stock. Cada venta queda en `sales` como «web:<pedido>»,
+  // con la misma regla que las de Mercado Libre: una sola vez por pedido y la cancelación vuelve una sola vez.
+  // La tienda cancela sólo lo que no salió del depósito; lo que vuelve después lo suma Fixy al ingresarlo.
+  async function channel({ method, path, data }) {
+    // Saldo por SKU y los pedidos web anotados en los últimos 40 días: la tienda reenvía sólo lo que falta.
+    if (method === 'GET' && path === '/canal/stock/saldo') return { body: { saldos: single().map(r => ({ sku: r.sku, stock: r.stock })),
+      pedidos: q("SELECT substr(order_id, 5) AS pedido, MIN(returned)=1 AS cancelado FROM sales WHERE order_id LIKE 'web:%' AND at >= ? GROUP BY order_id ORDER BY MIN(at)")
+        .all(now() - 40 * 86400000).map(r => ({ pedido: r.pedido, cancelado: !!r.cancelado })) } }
+    if (method !== 'POST' || !['/canal/stock/venta', '/canal/stock/cancelacion'].includes(path)) return null
+    const sale = path.endsWith('/venta')
+    const pedido = String(data?.pedido ?? '')
+    const items = sale ? data?.items : []
+    if (!/^[\w-]{1,80}$/.test(pedido) || !Array.isArray(items) || items.length > 50 ||
+      !items.every(i => typeof i?.sku === 'string' && Number.isSafeInteger(i.unidades) && i.unidades > 0 && i.unidades <= 1e6)) {
+      return { status: 400, body: { error: 'Pedido inválido' } }
+    }
+    const order = 'web:' + pedido
+    const touched = []
+    if (sale) {
+      const bySku = new Map(single().map(r => [r.sku, r.group_id]))
+      const units = new Map()
+      for (const i of items) if (bySku.has(i.sku)) units.set(bySku.get(i.sku), (units.get(bySku.get(i.sku)) ?? 0) + i.unidades)
+      tx(() => {
+        // Ya registrada (también si se canceló): no vuelve a descontar.
+        if (q('SELECT 1 FROM sales WHERE order_id=?').get(order)) return
+        for (const [groupId, n] of units) {
+          const g = groupRow.get(groupId)
+          if (!g) continue
+          const after = Math.max(0, g.stock - n)
+          q('INSERT INTO sales(account, order_id, group_id, group_name, units, before, after, at) VALUES(?,?,?,?,?,?,?,?)').run(g.account, order, groupId, g.name, n, g.stock, after, now())
+          q('UPDATE groups SET stock=? WHERE id=?').run(after, groupId)
+          if (n > g.stock) log(`venta ${order} · ${g.name} · faltaban ${n - g.stock} u: revisar`)
+          log(`venta ${order} · ${g.name} · −${n} u · stock ${g.stock} → ${after}`)
+          touched.push(groupId)
+        }
+      })
+    } else {
+      tx(() => {
+        for (const s of q('SELECT group_id, units FROM sales WHERE order_id=? AND returned=0').all(order)) {
+          q('UPDATE sales SET returned=1 WHERE order_id=? AND group_id=?').run(order, s.group_id)
+          const g = groupRow.get(s.group_id)
+          if (!g) continue
+          q('UPDATE groups SET stock=stock+? WHERE id=?').run(s.units, g.id)
+          log(`venta ${order} · cancelada sin despachar · ${g.name} · +${s.units} u · stock ${g.stock} → ${g.stock + s.units}`)
+          touched.push(g.id)
+        }
+      })
+    }
+    for (const groupId of touched) enqueue(`grupo ${groupId}`, () => syncGroup(groupId, true))
+    return { body: { aplicado: touched.length > 0 } }
+  }
+
   // Ronda de respaldo: trae las órdenes cambiadas desde la última ronda y corrige todos los avisos.
   async function round() {
     for (const a of q('SELECT id, checked_until FROM accounts WHERE active=1').all()) {
       try { await roundAccount(a) } catch (e) { log(`error · ronda de la cuenta ${a.id} · ${e.message}`) }
       try { await checkReturns(a.id) } catch (e) { log(`error · devoluciones de la cuenta ${a.id} · ${e.message}`) }
     }
-    try { await fixyRound() } catch (e) { log(`error · stock de Fixy · ${e.message}`) }
+    await fixyRound()
     save('ultima_ronda', now())
   }
   async function roundAccount(a) {
@@ -562,7 +629,7 @@ ${last.map(s => `<tr><td>${date(s.at)}</td><td>${esc(s.order_id)}</td><td>${esc(
   }
 
   return {
-    id: 'stock', title: 'Stock dinámico', page, route,
+    id: 'stock', title: 'Stock dinámico', page, route, channel,
     webhook({ topic, account, resource }) {
       const order = /^\/orders\/(\d{1,20})$/.exec(resource)?.[1]
       if (topic === 'orders_v2' && order) enqueue(`orden ${account}:${order}`, () => processOrder(account, order, null, true))
