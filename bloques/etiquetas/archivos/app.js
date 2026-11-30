@@ -1,8 +1,8 @@
-// Sección Etiquetas: 1) elegir envíos, 2) acomodar la hoja A4 en miniatura, 3) ver las hojas reales e imprimir.
-// En el celular es un paso por pantalla con una barra fija que dice el próximo paso; en la PC, todo a la vista.
-import { extract, compose, plan, render, size } from './pdf.mjs'
+// Ventas y etiquetas: el corte del día, las ventas del período como en Mercado Libre y la impresión de las elegidas
+// en hoja A4 (1 a 20 por hoja), térmica 10 × 15 o Zebra (ZPL). Sin animaciones (pedido del dueño).
+import { extract, compose, plan, render } from './pdf.mjs'
 
-const LABEL = { width: 283.46, height: 425.2 } // 10 × 15 cm en puntos: medida de Mercado Envíos para dibujar antes de traerlas
+const LABEL = { width: 283.46, height: 425.2 } // 10 × 15 cm: medida de Mercado Envíos, para calcular antes de traerlas
 const h = (tag, attrs = {}, ...children) => {
   const el = document.createElement(tag)
   for (const [k, v] of Object.entries(attrs)) {
@@ -13,234 +13,211 @@ const h = (tag, attrs = {}, ...children) => {
   el.append(...children.flat().filter(c => c != null && c !== false))
   return el
 }
-const ago = iso => {
-  const min = Math.round((Date.now() - Date.parse(iso)) / 60000)
-  const rt = new Intl.RelativeTimeFormat('es', { numeric: 'auto' })
-  return min < 60 ? rt.format(-min, 'minute') : min < 1440 ? rt.format(-Math.round(min / 60), 'hour') : rt.format(-Math.round(min / 1440), 'day')
-}
+const pesos = n => '$ ' + Math.round(n).toLocaleString('es-AR')
+const AR = 3 * 3600000
+const dia = ms => new Date(ms - AR).toISOString().slice(0, 10)
+const hora = iso => new Date(iso).toLocaleTimeString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+const fecha = iso => new Date(iso).toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', weekday: 'long', day: 'numeric', month: 'numeric' })
+const faltan = ms => { const m = Math.max(0, Math.round(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min` }
+const LOGISTICA = { self_service: ['Flex', 'flex'], cross_docking: ['Colecta', 'colecta'], xd_drop_off: ['Places', 'colecta'], drop_off: ['Correo', 'colecta'], fulfillment: ['Full', 'colecta'] }
+const ESTADO = { imprimir: 'Para imprimir', entregar: 'Impresa', shipped: 'En camino', entregada: 'Entregada', delivered: 'Entregada', cancelled: 'Cancelada',
+  not_delivered: 'No entregada', pending: 'Pendiente', handling: 'En preparación', 'sin-envio': 'Sin envío', desconocido: 'Sin datos del envío' }
+const plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`
+const icono = () => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 16 16'); s.setAttribute('aria-hidden', 'true')
+  s.innerHTML = '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 4.5V8l2.5 1.5" fill="none" stroke="currentColor" stroke-width="2"/>'; return s }
 
 function start(root) {
   const account = root.dataset.cuenta
-  const s = { estado: 'imprimir', rows: [], selected: new Set(), labels: [], thumbs: [], perSheet: 5, products: false, accepted: false,
-    pdf: null, result: null, paso: 1, sheet: 0, busy: '', error: '', more: false, loading: true, run: 0 }
+  const hoy = dia(Date.now())
+  const s = { desde: hoy, hasta: hoy, estado: 'imprimir', rows: [], selected: new Set(), cutoff: null, formato: '', porHoja: 3, productos: true,
+    busy: '', error: '', loading: true, more: false }
 
-  // ---- Estructura fija; cada parte se vuelve a dibujar sola.
+  // ---- Estructura fija
   const aviso = h('p', { class: 'et-aviso', role: 'status', 'aria-live': 'polite' })
-  const lista = h('div', { class: 'et-envios', role: 'group', 'aria-label': 'Envíos' })
-  const filtros = h('div', { class: 'et-filtros', role: 'tablist' })
-  const todas = h('input', { type: 'checkbox', onchange: e => { s.selected = new Set(e.target.checked ? s.rows.map(r => r.shipment) : []); draw() } })
-  const subir = h('input', { type: 'file', accept: 'application/pdf,.pdf', multiple: true, hidden: true, onchange: e => upload([...e.target.files]) })
-  const traer = h('button', { class: 'et-principal', onclick: fetchLabels })
-  const mini = h('div', { class: 'et-mini', role: 'img' })
-  const cuenta = h('output', { class: 'et-cuenta' })
-  const menos = h('button', { class: 'et-paso-boton', 'aria-label': 'Una etiqueta menos por hoja', onclick: () => setPer(s.perSheet - 1) }, '−')
-  const mas = h('button', { class: 'et-paso-boton', 'aria-label': 'Una etiqueta más por hoja', onclick: () => setPer(s.perSheet + 1) }, '+')
-  const hojaInfo = h('p', { class: 'et-chico' })
-  const paginas = h('div', { class: 'et-paginas' })
-  const reduccion = h('label', { class: 'et-reduccion', hidden: true })
-  const productos = h('label', { class: 'check', hidden: true }, h('input', { type: 'checkbox', onchange: e => { s.products = e.target.checked; rebuild() } }), ' Mostrar los productos que trae la etiqueta')
-  const hojas = h('div', { class: 'et-hojas' })
-  const imprimir = h('button', { class: 'et-principal', onclick: printNow })
-  const compartir = h('button', { class: 'secundario', onclick: share })
-  const vaciar = h('button', { class: 'secundario', onclick: () => { s.labels = []; s.thumbs = []; s.pdf = null; s.paso = 1; rebuild() } }, 'Vaciar')
-  const barra = h('div', { class: 'et-barra' })
-  const volver = n => h('button', { class: 'et-volver', onclick: () => go(n) }, '‹ Volver')
+  const corte = h('div', { class: 'et-corte' })
+  const kpis = h('div', { class: 'et-kpis' })
+  const rangos = h('div', { class: 'et-grupo', role: 'group', 'aria-label': 'Período' })
+  const desde = h('input', { type: 'date', 'aria-label': 'Desde', max: hoy, onchange: e => setRange(e.target.value, s.hasta) })
+  const hasta = h('input', { type: 'date', 'aria-label': 'Hasta', max: hoy, onchange: e => setRange(s.desde, e.target.value) })
+  const estados = h('div', { class: 'et-grupo', role: 'group', 'aria-label': 'Estado' })
+  const contador = h('output', { class: 'et-contador', 'aria-live': 'polite' })
+  const lista = h('div', { class: 'et-lista' })
+  const formatos = h('div', { class: 'et-formato', role: 'group', 'aria-label': 'Impresora' })
+  const porHoja = h('select', { 'aria-label': 'Etiquetas por hoja', onchange: e => { s.porHoja = Number(e.target.value); draw() } },
+    ...[1, 2, 3, 4, 6, 8, 10, 12, 15, 20].map(n => h('option', { value: n }, n === 3 ? '3 · tamaño oficial' : String(n))))
+  const variante = h('label', { class: 'et-variante' }, 'Por hoja ', porHoja)
+  const productos = h('label', { class: 'et-variante' }, h('input', { type: 'checkbox', checked: true, onchange: e => { s.productos = e.target.checked } }), 'Con el detalle de productos')
+  const reduccion = h('small', { class: 'et-reduccion' })
+  const descargar = h('button', { class: 'et-sec', onclick: () => run(false) }, 'Descargar')
+  const imprimir = h('button', { class: 'et-boton', onclick: () => run(true) })
+  const todas = h('button', { class: 'et-link', onclick: () => { const elegibles = visibles().filter(elegible).map(r => r.shipment)
+    s.selected = new Set(elegibles.every(id => s.selected.has(id)) ? [] : elegibles); draw() } })
 
   root.replaceChildren(
+    h('div', { class: 'et-cabeza', role: 'region', 'aria-label': 'Resumen' }, corte, kpis),
+    h('div', { class: 'et-filtros' }, rangos, h('span', { class: 'et-rango' }, 'Del ', desde, ' al ', hasta), h('span', { class: 'et-sep' }), estados, contador),
     aviso,
-    h('div', { class: 'et-pasos' },
-      h('section', { class: 'et-paso', 'data-n': '1' },
-        h('header', {}, h('span', { class: 'et-num' }, '1'), h('h2', {}, 'Elegí los envíos'), filtros),
-        lista,
-        h('div', { class: 'et-pie' }, h('label', { class: 'check' }, todas, ' Todas'),
-          h('label', { class: 'et-subir' }, subir, '¿Ya tenés el PDF? Subilo'), traer)),
-      h('section', { class: 'et-paso', 'data-n': '2' },
-        h('header', {}, volver(1), h('span', { class: 'et-num' }, '2'), h('h2', {}, 'Acomodá la hoja')),
-        h('div', { class: 'et-control' }, menos, h('div', { class: 'et-centro' }, cuenta, h('small', {}, 'por hoja A4')), mas),
-        mini, paginas, hojaInfo, reduccion, productos),
-      h('section', { class: 'et-paso', 'data-n': '3' },
-        h('header', {}, volver(2), h('span', { class: 'et-num' }, '3'), h('h2', {}, 'Imprimí')),
-        h('div', { class: 'et-pie' }, vaciar, compartir, imprimir), hojas)),
-    barra)
+    h('div', { class: 'et-acciones' }, todas),
+    lista,
+    h('div', { class: 'et-dock' }, h('div', { class: 'et-dock-fila' }, formatos, variante, productos, reduccion, h('span', { class: 'et-empuje' }), descargar, imprimir)))
 
-  // Arrastrar sobre la hoja en miniatura también cambia la cantidad (cada 36 px, una etiqueta).
-  let drag = null
-  mini.addEventListener('pointerdown', e => { drag = { x: e.clientX, n: s.perSheet }; mini.setPointerCapture(e.pointerId) })
-  mini.addEventListener('pointermove', e => { if (drag) setPer(drag.n + Math.round((e.clientX - drag.x) / 36)) })
-  mini.addEventListener('pointerup', () => { drag = null })
-  mini.addEventListener('pointercancel', () => { drag = null })
-
-  function setPer(n) {
-    n = Math.max(1, Math.min(20, n))
-    if (n === s.perSheet) return
-    s.perSheet = n; s.accepted = false; s.sheet = 0
-    rebuild()
-  }
-  function go(n) { s.paso = n; root.dataset.paso = n; draw(); root.querySelector(`.et-paso[data-n="${n}"]`)?.scrollIntoView({ block: 'start' }) }
-
-  // Lo que se dibuja en la miniatura: las etiquetas traídas o, antes, un casillero por envío elegido.
-  function cells() {
-    if (s.labels.length) return s.labels.map((l, i) => ({ label: l, thumb: s.thumbs[i] ?? '' }))
-    const chosen = s.rows.filter(r => s.selected.has(r.shipment))
-    return (chosen.length ? chosen : [{ lines: [] }, { lines: [] }, { lines: [] }]).map(r => ({ label: LABEL, thumb: r.lines?.[0]?.thumb ?? '', ghost: !r.shipment }))
-  }
-  function layoutNow() {
-    const list = cells()
-    try { return { list, result: s.labels.length ? plan(s.labels, s.perSheet, { includeProducts: s.products }) : plan(list.map(c => c.label), s.perSheet) } } catch (e) { return { list, error: e.message } }
+  const elegible = r => r.state === 'imprimir' || r.state === 'entregar'
+  const visibles = () => s.rows.filter(r => s.estado === 'todas' || r.state === s.estado)
+  function setRange(a, b) {
+    if (!a || !b) return
+    if (a > b) [a, b] = [b, a]
+    s.desde = a; s.hasta = b; s.selected.clear(); load()
   }
 
   // ---- Dibujo
-  let lastListed = ''
   function draw() {
-    root.dataset.paso = s.paso
     aviso.textContent = s.error || s.busy
     aviso.className = 'et-aviso' + (s.error ? ' error' : s.busy ? ' ocupado' : '')
-    filtros.replaceChildren(...[['imprimir', 'Para imprimir'], ['entregar', 'Para entregar']].map(([k, t]) =>
-      h('button', { role: 'tab', 'aria-selected': String(s.estado === k), class: 'et-filtro', onclick: () => { s.estado = k; s.selected.clear(); load() } }, t)))
-    const listed = [s.loading, s.estado, s.more, ...s.rows.map(r => r.shipment)].join()
-    if (listed !== lastListed) { lastListed = listed; lista.replaceChildren(...(s.loading ? [h('p', { class: 'et-vacio' }, 'Buscando envíos en Mercado Libre… (la primera vez puede tardar unos segundos)')]
-      : s.rows.length ? s.rows.map(card)
-      : [h('p', { class: 'et-vacio' }, s.estado === 'imprimir' ? 'No hay etiquetas pendientes de imprimir.' : 'No hay paquetes impresos esperando la entrega.')]),
-      ...(s.more ? [h('p', { class: 'et-chico' }, 'Se muestran las 300 ventas más recientes de los últimos 30 días.')] : [])) }
-    for (const c of lista.querySelectorAll('.et-envio')) {
-      const on = s.selected.has(c.dataset.envio)
-      c.classList.toggle('elegido', on); c.querySelector('input').checked = on
-    }
-    todas.checked = s.rows.length > 0 && s.selected.size === s.rows.length
-    todas.disabled = !s.rows.length
-    const n = s.selected.size
-    traer.textContent = n ? `Traer ${n} etiqueta${n > 1 ? 's' : ''}` : 'Elegí envíos'
-    traer.disabled = !n || !!s.busy
-    if (s.estado === 'entregar' && n) traer.textContent = `Reimprimir ${n}`
+    desde.value = s.desde; hasta.value = s.hasta
+    const ayer = dia(Date.now() - 86400000), semana = dia(Date.now() - 6 * 86400000)
+    rangos.replaceChildren(...[['Hoy', hoy, hoy], ['Ayer', ayer, ayer], ['7 días', semana, hoy]].map(([t, a, b]) =>
+      h('button', { class: 'et-chip', 'aria-pressed': String(s.desde === a && s.hasta === b), onclick: () => setRange(a, b) }, t)))
+    const cuenta = k => k === 'todas' ? s.rows.length : s.rows.filter(r => r.state === k).length
+    estados.replaceChildren(...[['imprimir', 'Para imprimir'], ['entregar', 'Para entregar'], ['todas', 'Todas']].map(([k, t]) =>
+      h('button', { class: 'et-chip', 'aria-pressed': String(s.estado === k), onclick: () => { s.estado = k; draw() } }, t, h('span', { class: 'et-n' }, String(cuenta(k))))))
 
-    const { list, result, error } = layoutNow()
-    cuenta.value = s.perSheet
-    menos.disabled = s.perSheet <= 1; mas.disabled = s.perSheet >= 20
-    const pages = result?.pages ?? []
-    s.sheet = Math.min(s.sheet, Math.max(0, pages.length - 1))
-    mini.setAttribute('aria-label', `Hoja A4 horizontal con ${s.perSheet} etiquetas, ${result ? `${result.columns} columnas y ${result.rows} filas` : ''}`)
-    mini.replaceChildren(...(pages[s.sheet] ?? []).map(p => h('i', {
-      class: list[p.index]?.ghost ? 'vacia' : '',
-      style: `left:${p.x / 8.4188976}%;bottom:${p.y / 5.95275591}%;width:${p.width / 8.4188976}%;height:${p.height / 5.95275591}%;--d:${(p.index % s.perSheet) * 18}ms`,
-    }, list[p.index]?.thumb ? h('img', { src: list[p.index].thumb, alt: '' }) : null, h('b', {}, String(p.index + 1)))))
-    paginas.replaceChildren(...(pages.length > 1 ? pages.map((_, i) => h('button', { class: 'et-punto', 'aria-label': `Ver hoja ${i + 1}`, 'aria-current': i === s.sheet ? 'true' : null, onclick: () => { s.sheet = i; draw() } })) : []))
-    const sheets = pages.length
-    const first = pages[0]?.[0]
-    hojaInfo.textContent = error ? error : `${list.length} etiqueta${list.length === 1 ? '' : 's'} → ${sheets} hoja${sheets === 1 ? '' : 's'} · ${result.columns} × ${result.rows}${first ? ` · cada una ${size(first)}` : ''}`
-    const reduced = !!s.labels.length && result && result.minScale < 0.999
-    reduccion.hidden = !reduced
-    if (reduced) reduccion.replaceChildren(h('input', { type: 'checkbox', checked: s.accepted, onchange: e => { s.accepted = e.target.checked; draw() } }),
-      h('span', {}, h('b', {}, `Se achican al ${Math.round(result.minScale * 100)} %.`), ' Mercado Envíos documenta 3 por A4. Probá que el código se lea antes de despachar. Usar igual'))
-    productos.hidden = !s.labels.some(l => l.nativeProducts)
-    const ready = !!s.pdf && (!reduced || s.accepted)
-    imprimir.textContent = s.pdf ? `Imprimir ${sheets} hoja${sheets === 1 ? '' : 's'}` : 'Imprimir'
-    imprimir.disabled = !ready || !!s.busy
-    compartir.textContent = matchMedia('(pointer: coarse)').matches ? 'Compartir PDF' : 'Descargar PDF'
-    compartir.disabled = !ready
-    vaciar.disabled = !s.labels.length
+    drawHead()
+    const rows = visibles()
+    const elegidas = rows.filter(r => s.selected.has(r.shipment))
+    contador.textContent = s.loading ? '' : `${plural(rows.length, 'venta', 'ventas')}${elegidas.length ? ` · ${plural(elegidas.length, 'elegida', 'elegidas')}` : ''}`
+    const elegibles = rows.filter(elegible)
+    todas.hidden = !elegibles.length
+    todas.textContent = elegibles.every(r => s.selected.has(r.shipment)) ? 'Quitar la selección' : `Elegir ${plural(elegibles.length, 'etiqueta', 'etiquetas')} para imprimir`
+    lista.replaceChildren(...(s.loading ? [h('p', { class: 'et-vacio' }, 'Buscando ventas en Mercado Libre…')]
+      : rows.length ? rows.map(ticket) : [h('p', { class: 'et-vacio' }, s.estado === 'imprimir' ? 'No hay etiquetas para imprimir en este período.' : 'No hay ventas en este período.')]),
+      ...(s.more ? [h('p', { class: 'et-chico' }, 'Se muestran las 500 ventas más recientes del período.')] : []))
 
-    // La barra fija del celular dice el próximo paso.
-    const next = s.paso === 1 ? traer : s.paso === 2
-      ? h('button', { class: 'et-principal', disabled: !s.labels.length, onclick: () => go(3) }, s.labels.length ? `Ver ${sheets} hoja${sheets === 1 ? '' : 's'}` : 'Primero traé etiquetas')
-      : imprimir
-    barra.replaceChildren(next.cloneNode(true))
-    barra.firstChild.onclick = () => next.click()
+    formatos.replaceChildren(...[['a4', 'Hoja A4', ''], ['termica', 'Térmica', ' 10 × 15'], ['zpl', 'Zebra', ' (ZPL)']].map(([k, t, extra]) =>
+      h('button', { 'aria-pressed': String(s.formato === k), onclick: () => { s.formato = k; draw() } }, h('i', { class: 'et-papel-' + k, 'aria-hidden': 'true' }), t, h('span', { class: 'et-largo' }, extra))))
+    variante.hidden = s.formato !== 'a4'
+    porHoja.value = String(s.porHoja)
+    productos.hidden = s.formato === 'zpl'
+    let escala = 1
+    if (s.formato === 'a4' && elegidas.length) try { escala = plan(elegidas.map(() => LABEL), s.porHoja).minScale } catch {}
+    reduccion.hidden = escala > 0.99
+    reduccion.textContent = `Se achican al ${Math.round(escala * 100)} %: probá que el código se lea antes de despachar.`
+    const n = elegidas.length
+    const hojas = s.formato === 'a4' ? Math.ceil(n / s.porHoja) : n
+    imprimir.disabled = descargar.disabled = !n || !!s.busy
+    imprimir.hidden = s.formato === 'zpl'
+    descargar.className = s.formato === 'zpl' ? 'et-boton' : 'et-sec'
+    descargar.textContent = s.formato === 'zpl' ? (n ? `Descargar ${plural(n, 'etiqueta', 'etiquetas')} ZPL` : 'Elegí ventas') : 'Descargar PDF'
+    imprimir.textContent = !n ? 'Elegí ventas' : `Imprimir ${plural(n, 'etiqueta', 'etiquetas')}${s.formato === 'a4' ? ` · ${plural(hojas, 'hoja', 'hojas')}` : ''}`
   }
 
-  function card(r) {
-    const on = s.selected.has(r.shipment)
+  // Cabecera: el próximo corte de hoy y el resumen del período.
+  function drawHead() {
+    const ahora = Date.now()
+    const deHoy = s.rows.filter(r => r.until && dia(Date.parse(r.until)) === hoy && elegible(r))
+    const flex = s.cutoff !== null && s.cutoff !== undefined ? Date.parse(`${hoy}T${String(s.cutoff).padStart(2, '0')}:00:00-03:00`) : null
+    const otros = deHoy.filter(r => r.logistic !== 'self_service').map(r => Date.parse(r.until)).sort((a, b) => a - b)
+    const proximo = [flex, ...otros].filter(t => t && t > ahora).sort((a, b) => a - b)[0]
+    const titulo = flex && proximo === flex ? 'Corte Flex de hoy' : proximo ? 'Próximo despacho' : 'Corte de hoy'
+    corte.replaceChildren(
+      h('small', {}, titulo),
+      h('strong', { class: 'num' }, proximo ? hora(proximo) : flex ? hora(flex) : '—'),
+      h('span', {}, proximo ? ['Faltan ', h('em', { class: 'num' }, faltan(proximo - ahora))] : flex ? 'Ya pasó el corte de Flex' : 'Sin cortes pendientes hoy',
+        otros.length && proximo === flex ? ` · Colecta hasta las ${hora(otros[0])}` : ''))
+    const ventas = s.rows.reduce((t, r) => t + r.orders.length, 0)
+    const unidades = s.rows.reduce((t, r) => t + r.lines.reduce((u, l) => u + l.quantity, 0), 0)
+    const vendido = s.rows.reduce((t, r) => t + r.price, 0), neto = s.rows.reduce((t, r) => t + r.net, 0)
+    const flexes = s.rows.filter(r => r.logistic === 'self_service').length
+    const periodo = s.desde === s.hasta ? (s.desde === hoy ? 'de hoy' : `del ${s.desde.split('-').reverse().join('/')}`) : 'del período'
+    kpis.replaceChildren(
+      h('div', { class: 'et-kpi' }, h('small', {}, `Ventas ${periodo}`), h('b', { class: 'num' }, String(ventas)), h('span', {}, `${flexes} Flex · ${s.rows.length - flexes} otras`)),
+      h('div', { class: 'et-kpi' }, h('small', {}, 'Unidades'), h('b', { class: 'num' }, String(unidades)), h('span', {}, plural(s.rows.filter(r => r.state === 'imprimir').length, 'sin imprimir', 'sin imprimir'))),
+      h('div', { class: 'et-kpi' }, h('small', {}, 'Te queda neto'), h('b', { class: 'num' }, pesos(neto)), h('span', {}, `de ${pesos(vendido)} vendidos${s.rows.some(r => r.estimated) ? ' · estimado' : ''}`)))
+  }
+
+  function plazo(r) {
+    if (!r.until || !elegible(r)) return null
+    const t = Date.parse(r.until), cuando = dia(t) === hoy ? 'hoy' : dia(t) === dia(Date.now() + 86400000) ? 'mañana' : `el ${fecha(r.until)}`
+    const tarde = t < Date.now(), urgente = r.logistic === 'self_service' && cuando === 'hoy'
+    return h('span', { class: 'et-plazo' + (tarde ? ' vencido' : urgente ? '' : ' tranquilo') }, icono(),
+      `${r.logistic === 'self_service' ? 'Entregar' : 'Despachar'} ${cuando} antes de las ${hora(r.until)}${tarde ? ' · vencido' : ''}`)
+  }
+  function ticket(r) {
     const first = r.lines[0] ?? {}
-    const units = r.lines.reduce((t, l) => t + l.quantity, 0)
-    return h('label', { class: 'et-envio' + (on ? ' elegido' : ''), 'data-envio': r.shipment },
-      h('input', { type: 'checkbox', checked: on, onchange: e => { e.target.checked ? s.selected.add(r.shipment) : s.selected.delete(r.shipment); draw() } }),
-      first.thumb ? h('img', { src: first.thumb, alt: '', loading: 'lazy' }) : h('span', { class: 'et-sinfoto' }),
-      h('span', { class: 'et-texto' },
-        h('b', {}, first.title || 'Producto'),
-        h('small', {}, [first.variant, r.lines.length > 1 ? `y ${r.lines.length - 1} producto${r.lines.length > 2 ? 's' : ''} más` : null, ago(r.date)].filter(Boolean).join(' · '))),
-      h('span', { class: 'et-unidades', 'aria-label': `${units} unidades` }, `×${units}`))
+    const unidades = r.lines.reduce((t, l) => t + l.quantity, 0)
+    const [log, clase] = LOGISTICA[r.logistic] ?? ['Envío', 'colecta']
+    const puede = elegible(r)
+    const on = s.selected.has(r.shipment)
+    const otros = r.lines.length > 1 ? ` y ${plural(r.lines.length - 1, 'producto más', 'productos más')}` : ''
+    return h('label', { class: 'et-venta' + (on ? ' elegida' : '') + (puede ? '' : ' fija') },
+      puede ? h('input', { type: 'checkbox', checked: on, 'aria-label': `Elegir ${first.title}`, onchange: e => { e.target.checked ? s.selected.add(r.shipment) : s.selected.delete(r.shipment); draw() } }) : h('span'),
+      first.thumb ? h('img', { class: 'et-foto', src: first.thumb, alt: '', loading: 'lazy' }) : h('span', { class: 'et-foto' }),
+      h('span', { class: 'et-cuerpo' },
+        h('span', { class: 'et-titulo' }, (first.title || 'Producto') + otros),
+        h('span', { class: 'et-meta' }, h('span', { class: 'et-badge ' + clase }, log), h('span', { class: 'et-uds' }, '×' + unidades),
+          first.variant ? h('span', {}, first.variant) : null, r.city ? h('span', {}, r.city) : null,
+          puede ? null : h('span', { class: 'et-estado' }, ESTADO[r.state] ?? r.state), h('span', { class: 'et-id' }, '#' + r.orders[0])),
+        plazo(r)),
+      h('span', { class: 'et-tag' }, h('span', { class: 'et-precio num' }, pesos(r.price)),
+        h('span', { class: 'et-neto' }, r.estimated ? 'Te queda aprox. ' : 'Te queda ', h('b', { class: 'num' }, pesos(r.net)))))
   }
 
   // ---- Datos
   async function load() {
     s.loading = true; s.error = ''; draw()
     try {
-      const r = await fetch(`/panel/etiquetas/envios?cuenta=${encodeURIComponent(account)}&estado=${s.estado}`)
+      const r = await fetch(`/panel/etiquetas/ventas?${new URLSearchParams({ cuenta: account, desde: s.desde, hasta: s.hasta })}`)
       if (!r.ok) throw Error(await r.text())
       const data = await r.json()
-      s.rows = data.rows; s.more = data.more
-      s.selected = new Set([...s.selected].filter(id => s.rows.some(r => r.shipment === id)))
-    } catch (e) { s.error = 'No se pudieron leer los envíos: ' + e.message; s.rows = [] }
+      s.rows = data.rows; s.more = data.more; s.cutoff = data.cutoff
+      if (!s.formato) s.formato = data.printer === 'termica' ? 'termica' : 'a4'
+      s.selected = new Set([...s.selected].filter(id => s.rows.some(x => x.shipment === id && elegible(x))))
+    } catch (e) { s.error = 'No se pudieron leer las ventas: ' + e.message; s.rows = [] }
     s.loading = false; draw()
   }
-  async function fetchLabels() {
-    const ids = s.rows.filter(r => s.selected.has(r.shipment)).map(r => r.shipment)
+
+  // Trae las etiquetas de las elegidas y las imprime o las descarga en el formato elegido.
+  async function run(print) {
+    const ids = visibles().filter(r => s.selected.has(r.shipment)).map(r => r.shipment)
     if (!ids.length) return
-    s.busy = `Trayendo ${ids.length} etiqueta${ids.length > 1 ? 's' : ''} de Mercado Libre…`; s.error = ''; draw()
+    s.busy = `Trayendo ${plural(ids.length, 'etiqueta', 'etiquetas')} de Mercado Libre…`; s.error = ''; draw()
     try {
-      const body = new URLSearchParams([['cuenta', account], ...ids.map(id => ['envio', id])])
+      const body = new URLSearchParams([['cuenta', account], ['formato', s.formato === 'zpl' ? 'zpl' : 'pdf'], ...ids.map(id => ['envio', id])])
       const r = await fetch('/panel/etiquetas/pdf', { method: 'POST', body })
-      if (!r.ok || !(r.headers.get('content-type') ?? '').includes('pdf')) throw Error(await r.text())
-      const found = await extract(await r.arrayBuffer(), { name: 'Mercado Libre', key: 'ml' + Date.now() })
-      // Mercado Libre devuelve una etiqueta por envío, en el mismo orden: así cada casillero lleva su foto.
-      const photos = found.length === ids.length ? ids.map(id => s.rows.find(x => x.shipment === id)?.lines[0]?.thumb ?? '') : []
-      s.labels.push(...found); s.thumbs.push(...found.map((_, i) => photos[i] ?? ''))
-      s.selected.clear(); s.busy = ''
-      go(2); rebuild(); load()
-    } catch (e) { s.busy = ''; s.error = 'No se pudieron traer: ' + e.message; draw() }
+      if (!r.ok) throw Error(await r.text())
+      const bytes = await r.arrayBuffer()
+      if (s.formato === 'zpl') {
+        const zip = (r.headers.get('content-type') ?? '').includes('zip')
+        save(new Blob([bytes]), `etiquetas-${dia(Date.now())}.${zip ? 'zip' : 'zpl'}`)
+      } else {
+        s.busy = 'Armando las hojas…'; draw()
+        const found = await extract(bytes, { name: 'Mercado Libre', key: 'ml' + Date.now() })
+        const termica = s.formato === 'termica'
+        const { bytes: pdf } = await compose(found, s.porHoja, { includeProducts: s.productos, thermal: termica })
+        if (print) await printPdf(pdf, termica)
+        else save(new Blob([pdf], { type: 'application/pdf' }), `etiquetas-${dia(Date.now())}.pdf`)
+      }
+      s.busy = ''; s.selected.clear(); load()
+    } catch (e) { s.busy = ''; s.error = 'No se pudieron traer las etiquetas: ' + e.message; draw() }
   }
-  async function upload(files) {
-    s.busy = 'Leyendo el PDF…'; s.error = ''; draw()
-    try {
-      for (const f of files) { const found = await extract(await f.arrayBuffer(), { name: f.name, key: f.name + Date.now() }); s.labels.push(...found); s.thumbs.push(...found.map(() => '')) }
-      s.busy = ''; go(2); rebuild()
-    } catch (e) { s.busy = ''; s.error = e.message; draw() }
-    subir.value = ''
-  }
-
-  // Arma el PDF final y la vista previa real; un cambio nuevo cancela el anterior.
-  let timer
-  function rebuild() {
-    draw()
-    clearTimeout(timer)
-    if (!s.labels.length) { s.pdf = null; hojas.replaceChildren(h('p', { class: 'et-vacio' }, 'Acá aparecen las hojas listas para imprimir.')); return draw() }
-    timer = setTimeout(async () => {
-      const run = ++s.run
-      try {
-        const { bytes, plan: result } = await compose(s.labels, s.perSheet, { includeProducts: s.products })
-        if (run !== s.run) return
-        s.pdf = bytes; s.result = result
-        const box = h('div', { class: 'et-hojas-lista' })
-        await render(bytes, box, { scale: Math.min(2, (hojas.clientWidth || 800) / 842 * devicePixelRatio), cancelled: () => run !== s.run })
-        if (run === s.run) hojas.replaceChildren(box)
-      } catch (e) { if (run === s.run) { s.pdf = null; s.error = e.message } }
-      if (run === s.run) draw()
-    }, 200)
-  }
-
-  // Imprimir: las hojas a 300 ppp (200 en el celular) en una capa que sólo existe para la impresora (A4 horizontal, sin márgenes).
-  async function printNow() {
-    if (!s.pdf) return
-    const layer = document.getElementById('et-impresion') ?? document.body.appendChild(h('div', { id: 'et-impresion', 'aria-hidden': 'true' }))
-    s.busy = 'Preparando la impresión…'; draw()
-    try {
-      layer.replaceChildren()
-      await render(s.pdf, layer, { scale: (matchMedia('(pointer: coarse)').matches ? 200 : 300) / 72 })
-      s.busy = ''; draw()
-      addEventListener('afterprint', () => layer.replaceChildren(), { once: true })
-      requestAnimationFrame(() => print())
-    } catch (e) { s.busy = ''; s.error = 'No se pudo preparar la impresión: ' + e.message + '. Usá «Descargar PDF».'; draw() }
-  }
-  async function share() {
-    if (!s.pdf) return
-    const file = new File([s.pdf], `etiquetas-${new Date().toISOString().slice(0, 10)}.pdf`, { type: 'application/pdf' })
-    if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [file] })) {
-      try { return await navigator.share({ files: [file], title: 'Etiquetas A4' }) } catch (e) { if (e.name === 'AbortError') return }
-    }
-    const a = h('a', { href: URL.createObjectURL(file), download: file.name })
+  function save(blob, name) {
+    const a = h('a', { href: URL.createObjectURL(blob), download: name })
     document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000)
   }
+  // Imprimir: las páginas a 300 ppp en una capa que sólo existe para la impresora, con la medida del papel elegido.
+  async function printPdf(pdf, termica) {
+    const layer = document.getElementById('et-impresion') ?? document.body.appendChild(h('div', { id: 'et-impresion', 'aria-hidden': 'true' }))
+    const papel = document.getElementById('et-papel') ?? document.head.appendChild(h('style', { id: 'et-papel' }))
+    papel.textContent = termica ? '@page{size:100mm 150mm;margin:0}#et-impresion canvas{width:100mm;height:150mm}'
+      : '@page{size:A4 landscape;margin:0}#et-impresion canvas{width:297mm;height:210mm}'
+    layer.replaceChildren()
+    await render(pdf, layer, { scale: 300 / 72 })
+    addEventListener('afterprint', () => layer.replaceChildren(), { once: true })
+    requestAnimationFrame(() => print())
+  }
 
-  rebuild(); load()
+  // El corte cuenta los minutos sin volver a pedir datos.
+  const reloj = setInterval(() => { if (!root.isConnected) clearInterval(reloj); else if (!s.loading) drawHead() }, 60000)
+  load()
 }
 
 const boot = () => { const root = document.getElementById('etiquetas'); if (root && !root.dataset.listo) { root.dataset.listo = '1'; start(root) } }

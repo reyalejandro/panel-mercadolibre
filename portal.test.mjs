@@ -130,6 +130,7 @@ function fakeMercadoLibre() {
     if (order) return state.orders[order] ? json(state.orders[order]) : json({}, 404)
     if (url.pathname === '/orders/search') return json({ results: state.search.map(id => state.orders[id]), paging: { total: state.search.length } })
     const shipment = /^\/shipments\/(\d+)$/.exec(url.pathname)?.[1]
+    if (shipment) state.shipmentCalls = (state.shipmentCalls ?? 0) + 1
     if (shipment) return json({ id: Number(shipment), sender_id: 7, mode: 'me2', logistic_type: 'drop_off', status: state.shipments[shipment] ?? 'ready_to_ship',
       substatus: state.substatus?.[shipment] ?? 'ready_to_print', logistic: { type: state.logistic?.[shipment] ?? 'drop_off' },
       destination: { shipping_address: { city: { name: state.city?.[shipment] ?? 'Lanús' }, state: { name: 'Buenos Aires' } } } })
@@ -138,7 +139,15 @@ function fakeMercadoLibre() {
     if (url.pathname === '/post-purchase/v1/claims/search') return json({ data: state.claims?.[url.searchParams.get('order_id')] ?? [] })
     const claim = /^\/post-purchase\/v2\/claims\/(\d+)\/returns$/.exec(url.pathname)?.[1]
     if (claim) return state.returns?.[claim] ? json(state.returns[claim]) : json({}, 404)
-    // Etiquetas oficiales: un PDF con una página de 10 × 15 cm por envío, como Mercado Libre.
+    // Flex de la cuenta: suscripción y corte de 13 h entre semana, 12 h el fin de semana; impresora térmica elegida.
+    if (url.pathname === '/flex/sites/MLA/users/7/subscriptions/v1') return json([{ mode: 'FLEX', status: 'in', service_id: 55, configuration: { set: { coverage: { capabilities: { cutoff_by_zone: false } } } } }])
+    if (url.pathname === '/flex/sites/MLA/users/7/services/55/configurations/delivery-ranges/v1') return json({ delivery_ranges: { week: [{ cutoff: 13 }], saturday: [{ cutoff: 12 }], sunday: [{ cutoff: 12 }] } })
+    if (url.pathname === '/users/7/shipping_preferences') return json({ thermal_printer: true })
+    // Etiquetas oficiales: un PDF con una página de 10 × 15 cm por envío, como Mercado Libre, o ZPL.
+    if (url.pathname === '/shipment_labels' && url.searchParams.get('response_type') === 'zpl2') {
+      ;(state.labelCalls ??= []).push('zpl:' + url.searchParams.get('shipment_ids'))
+      return res.writeHead(200, { 'Content-Type': 'text/plain' }).end('^XA^FO50,50^FDMercado Envios^FS^XZ')
+    }
     if (url.pathname === '/shipment_labels') {
       const ids = url.searchParams.get('shipment_ids').split(',')
       ;(state.labelCalls ??= []).push(ids.join(','))
@@ -706,20 +715,32 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
     assert.match(await where(panel('/panel/precios/calcular', { cuenta: '7', producto: 'U1', principal: 'MLA9', precio: '1' })), /^\/panel\/precios\?error=/)
     assert.match(await where(panel('/panel/precios/calcular', { cuenta: '7', producto: 'U1', principal: 'MLA1', precio: 'mucho' })), /error=Escribí el precio/)
 
-    // Etiquetas: un carrito (dos ventas, un envío) es una etiqueta; las entregadas no se consultan.
+    // Ventas y etiquetas: un carrito (dos ventas, un envío) es una etiqueta; las entregadas no consultan su envío.
+    // El neto sin datos de Inicio se estima: precio menos la comisión de cada unidad.
     const paid = (id, shipping, tags = [], item = 'MLA1') => ({ id, status: 'paid', tags, date_created: '2026-11-24T10:00:00-03:00', shipping: { id: shipping },
-      order_items: [{ item: { id: item, title: ml.items[item].title }, quantity: 2 }] })
+      total_amount: 20000, order_items: [{ item: { id: item, title: ml.items[item].title }, quantity: 2, sale_fee: 2000 }] })
     Object.assign(ml.orders, { 201: paid(201, 901, ['not_delivered']), 202: paid(202, 901, [], 'MLA4'), 203: paid(203, 903, ['delivered']), 204: paid(204, 904) })
     ml.search = [201, 202, 203, 204]
     ml.substatus = { 904: 'printed' }
     ml.shipments[903] = 'delivered'
+    ml.logistic = { ...ml.logistic, 901: 'self_service' }
     const labelsPage = await (await panel('/panel/etiquetas')).text()
-    assert.match(labelsPage, /aria-current="page">Etiquetas/)
+    assert.match(labelsPage, /aria-current="page">Ventas y etiquetas/)
     assert.ok(labelsPage.includes('<div id="etiquetas" data-cuenta="7">'))
-    const pendingRows = await (await panel('/panel/etiquetas/envios?cuenta=7&estado=imprimir')).json()
-    assert.deepEqual(pendingRows.rows.map(r => [r.shipment, r.orders, r.lines.length, r.lines[0].thumb]), [['901', ['201', '202'], 2, 'https://foto.example/1.jpg']])
-    assert.deepEqual((await (await panel('/panel/etiquetas/envios?cuenta=7&estado=entregar')).json()).rows.map(r => r.shipment), ['904'])
-    assert.equal((await panel('/panel/etiquetas/envios?cuenta=8&estado=imprimir')).status, 404)
+    const shipmentCalls = () => ml.shipmentCalls ?? 0
+    const sold = await (await panel('/panel/etiquetas/ventas?cuenta=7&desde=2026-11-24&hasta=2026-11-24')).json()
+    assert.deepEqual(sold.rows.map(r => [r.shipment, r.orders, r.state, r.lines.length, r.price, r.net, r.estimated]), [
+      ['901', ['201', '202'], 'imprimir', 2, 40000, 32000, true], ['903', ['203'], 'entregada', 1, 20000, 16000, true], ['904', ['204'], 'entregar', 1, 20000, 16000, true]])
+    assert.equal(sold.rows[0].lines[0].thumb, 'https://foto.example/1.jpg')
+    assert.equal(sold.rows[0].logistic, 'self_service')
+    assert.ok([12, 13].includes(sold.cutoff), 'el corte Flex del día, según la suscripción de la cuenta')
+    assert.equal(sold.printer, 'termica', 'la impresora térmica elegida en Mercado Libre')
+    const before = shipmentCalls()
+    await panel('/panel/etiquetas/ventas?cuenta=7&desde=2026-11-24&hasta=2026-11-24')
+    assert.equal(shipmentCalls(), before, 'los envíos se guardan un minuto: una segunda lectura no los vuelve a pedir')
+    assert.match(await (await panel('/panel/etiquetas/ventas?cuenta=7&desde=2026-10-01&hasta=2026-11-24')).text(), /hasta 31 días/)
+    assert.match(await (await panel('/panel/etiquetas/ventas?cuenta=7&desde=ayer&hasta=hoy')).text(), /rango de fechas válido/)
+    assert.equal((await panel('/panel/etiquetas/ventas?cuenta=8')).status, 404)
     // Archivos del navegador: comprimidos, con su tipo, y nada fuera de la carpeta.
     const script = await fetch(base + '/panel/etiquetas/archivos/app.js', { headers: { Authorization: authz, 'Accept-Encoding': 'gzip' } })
     assert.equal(script.status, 200)
@@ -739,6 +760,12 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
     assert.match(await stale.text(), /ya no está listo para imprimir/)
     assert.equal((await panel('/panel/etiquetas/pdf', [['cuenta', '7']])).status, 400)
     assert.deepEqual(ml.labelCalls, ['901,904'], 'un envío que no está listo no pide etiquetas')
+    // Zebra: el ZPL de Mercado Libre se descarga tal cual.
+    const zpl = await panel('/panel/etiquetas/pdf', [['cuenta', '7'], ['formato', 'zpl'], ['envio', '901']])
+    assert.equal(zpl.status, 200)
+    assert.match(zpl.headers.get('content-disposition'), /attachment; filename="etiquetas\.zpl"/)
+    assert.match(await zpl.text(), /^\^XA/)
+    assert.deepEqual(ml.labelCalls, ['901,904', 'zpl:901'])
 
     // Orden de las secciones: Stock, Precios y Etiquetas de entrada; se cambia, se guarda y la dirección sola abre la primera.
     const navOrder = async () => [...(await (await panel('/panel/precios')).text()).matchAll(/data-seccion="(\w+)"/g)].map(m => m[1])

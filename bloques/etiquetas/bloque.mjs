@@ -1,6 +1,6 @@
-// Bloque «Etiquetas»: los envíos de Mercado Envíos que hay que imprimir o entregar, y sus etiquetas oficiales en PDF.
-// El armado A4 (cuántas por hoja), la vista previa y la impresión pasan en el navegador (archivos/app.js),
-// con la misma lógica que la app local «Etiquetas MeLi». El servidor sólo lee ventas y trae el PDF de Mercado Libre.
+// Bloque «Ventas y etiquetas»: las ventas de un período como en Mercado Libre (foto, Flex o no, plazo, precio y neto),
+// el corte del día y las etiquetas oficiales para imprimir en hoja A4, térmica 10 × 15 o Zebra (ZPL).
+// El armado del PDF y la impresión pasan en el navegador (archivos/app.js); el servidor lee Mercado Libre.
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,10 +14,16 @@ const allowed = /^(?:[\w-]+\.(?:mjs|js|css)|lib\/[\w.-]+\.(?:mjs|js)|lib\/(?:sta
 
 const printable = s => s?.mode === 'me2' && s.logistic_type !== 'fulfillment' && s.status === 'ready_to_ship' &&
   ['ready_to_print', 'printed'].includes(s.substatus)
+const AR = 3 * 3600000 // Argentina, UTC−3 sin horario de verano
+const day = ms => new Date(ms - AR).toISOString().slice(0, 10)
+const startOf = d => Date.parse(`${d}T00:00:00-03:00`)
+const weekday = ms => ['sunday', 'week', 'week', 'week', 'week', 'week', 'saturday'][new Date(ms - AR).getUTCDay()]
 
 export default function etiquetas(ctx) {
-  const { ml, catalog, now, log } = ctx
+  const { db, ml, catalog, now, log } = ctx
   const fail = message => { throw new Error(message) }
+  const q = sql => db.prepare(sql)
+  const has = table => !!q("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)
 
   // Archivos del navegador: comprimidos una vez y guardados en memoria (unos 1,5 MB comprimidos en total, a demanda).
   const files = new Map()
@@ -36,73 +42,125 @@ export default function etiquetas(ctx) {
     return acceptsGzip ? { body: f.gz, type: f.type, gzip: true } : { body: f.body, type: f.type, gzip: false }
   }
 
-  // Estado de cada envío, un minuto en memoria: la lista y el pedido del PDF no lo consultan dos veces.
-  const seen = new Map()
-  async function shipment(account, id) {
-    const key = `${account}:${id}`
-    const hit = seen.get(key)
-    if (hit && now() - hit.at < 60000) return hit.value
-    const value = await ml(account, `/shipments/${id}`)
-    if (String(value?.id) !== String(id) || String(value?.sender_id) !== String(account)) fail(`El envío ${id} no es de esta cuenta`)
-    if (seen.size > 2000) seen.clear()
-    seen.set(key, { at: now(), value })
+  // Lecturas que cambian poco, en memoria: un envío en curso 1 minuto, uno terminado 1 hora;
+  // el corte Flex 30 minutos y la impresora de la cuenta 1 día.
+  const memo = new Map()
+  async function remember(key, ttl, read) {
+    const hit = memo.get(key)
+    if (hit && now() - hit.at < hit.ttl) return hit.value
+    const value = await read()
+    if (memo.size > 3000) memo.clear()
+    memo.set(key, { at: now(), ttl: typeof ttl === 'function' ? ttl(value) : ttl, value })
     return value
   }
+  const done = s => ['delivered', 'cancelled', 'not_delivered'].includes(s?.status)
+  const shipment = (account, id) => remember(`envio:${account}:${id}`, s => done(s) ? 3600000 : 60000, async () => {
+    const s = await ml(account, `/shipments/${id}`)
+    if (String(s?.id) !== String(id) || String(s?.sender_id) !== String(account)) fail(`El envío ${id} no es de esta cuenta`)
+    return s
+  })
 
-  // Ventas pagadas de los últimos 30 días que todavía no se entregaron, agrupadas por envío (un carrito = una etiqueta).
-  // Hasta 300 ventas (6 páginas): las entregadas se descartan por su tag, sin consultar su envío.
-  async function pending(account, state) {
-    const from = new Date(now() - 30 * 86400000).toISOString()
+  // Corte de Flex que la cuenta configuró en Mercado Libre: el del rango de entrega del día o, con corte por zona, el más temprano.
+  const flexCutoff = account => remember(`corte:${account}:${day(now())}`, 1800000, async () => {
+    const subs = await ml(account, `/flex/sites/MLA/users/${account}/subscriptions/v1`).catch(() => null)
+    const sub = (Array.isArray(subs) ? subs : []).find(s => s?.mode === 'FLEX' && s.status === 'in')
+    if (!sub) return null
+    const base = `/flex/sites/MLA/users/${account}/services/${sub.service_id}/configurations`
+    const today = weekday(now())
+    const ranges = await ml(account, `${base}/delivery-ranges/v1`).catch(() => null)
+    let hours = (ranges?.delivery_ranges?.[today] ?? []).map(r => r.cutoff)
+    if (sub.configuration?.set?.coverage?.capabilities?.cutoff_by_zone) {
+      const zones = await ml(account, `${base}/coverage/zones/v1`).catch(() => null)
+      hours = (zones?.zones ?? []).map(z => z.cutoff?.[today])
+    }
+    hours = hours.filter(h => Number.isInteger(h) && h >= 0 && h <= 23)
+    return hours.length ? Math.min(...hours) : null
+  })
+  // La impresora que el vendedor eligió en Mercado Libre: con térmica, la sección arranca en 10 × 15.
+  const printer = account => remember(`impresora:${account}`, 86400000, async () =>
+    (await ml(account, `/users/${account}/shipping_preferences`).catch(() => null))?.thermal_printer ? 'termica' : 'a4')
+
+  // Lo que te queda de cada venta: el cálculo de Inicio (cargos y envío facturados) cuando ya está; si no, el precio menos la comisión de la venta.
+  function net(account, orders) {
+    const rows = has('ventas_economia') ? q(`SELECT * FROM ventas_economia WHERE account=? AND complete=1 AND order_id IN (${orders.map(() => '?').join(',')})`)
+      .all(account, ...orders.map(o => String(o.id))) : []
+    const known = new Map(rows.map(r => [r.order_id, (r.total - r.fee_pct - r.fee_fixed - r.fee_other - r.taxes - r.ship_seller + r.flex_comp) / 100]))
+    let value = 0, estimated = false
+    for (const o of orders) {
+      if (known.has(String(o.id))) { value += known.get(String(o.id)); continue }
+      estimated = true
+      value += (Number(o.total_amount) || 0) - (o.order_items ?? []).reduce((t, l) => t + (Number(l.sale_fee) || 0) * (Number(l.quantity) || 0), 0)
+    }
+    return { value: Math.round(value), estimated }
+  }
+
+  // Ventas pagadas del período, una fila por envío (un carrito = una etiqueta). Hasta 500 ventas y 31 días.
+  async function sales(account, from, to) {
+    if (![from, to].every(d => /^\d{4}-\d{2}-\d{2}$/.test(d)) || startOf(to) < startOf(from)) fail('Elegí un rango de fechas válido')
+    if (startOf(to) - startOf(from) > 30 * 86400000) fail('Elegí un rango de hasta 31 días')
     const orders = []
     let total = 0
-    for (let offset = 0; offset < 300; offset += 50) {
-      const page = await ml(account, `/orders/search?${new URLSearchParams({ seller: account, 'order.status': 'paid', sort: 'date_desc', limit: '50',
-        offset: String(offset), 'order.date_created.from': from })}`)
+    for (let offset = 0; offset < 500; offset += 50) {
+      const page = await ml(account, `/orders/search?${new URLSearchParams({ seller: account, 'order.status': 'paid', sort: 'date_desc', limit: '50', offset: String(offset),
+        'order.date_created.from': new Date(startOf(from)).toISOString(), 'order.date_created.to': new Date(startOf(to) + 86400000 - 1).toISOString() })}`)
       orders.push(...(page?.results ?? []))
       total = page?.paging?.total ?? 0
       if (offset + 50 >= total) break
     }
     const groups = new Map()
     for (const o of orders) {
-      // Las entregadas y las sospechosas de fraude se saltean sin consultar su envío («not_delivered» = todavía sin entregar: se consulta).
-      if (!o?.shipping?.id || (o.tags ?? []).some(t => ['delivered', 'fraud_risk_detected'].includes(t))) continue
-      const id = String(o.shipping.id)
-      const g = groups.get(id) ?? { shipment: id, orders: [], date: o.date_created, lines: [] }
-      g.orders.push(String(o.id))
-      for (const line of o.order_items ?? []) {
-        g.lines.push({ item: String(line.item?.id ?? ''), title: String(line.item?.title ?? ''), quantity: Number(line.quantity) || 0,
-          variant: (line.item?.variation_attributes ?? []).map(a => a.value_name).filter(Boolean).join(' / ') })
+      if ((o.tags ?? []).includes('fraud_risk_detected')) continue
+      const key = o.shipping?.id ? String(o.shipping.id) : `venta-${o.id}`
+      const g = groups.get(key) ?? { shipment: o.shipping?.id ? key : null, orders: [], date: o.date_created, delivered: false, lines: [] }
+      g.orders.push(o)
+      g.delivered ||= (o.tags ?? []).includes('delivered')
+      if (Date.parse(o.date_created) < Date.parse(g.date)) g.date = o.date_created
+      for (const l of o.order_items ?? []) {
+        g.lines.push({ item: String(l.item?.id ?? ''), title: String(l.item?.title ?? ''), quantity: Number(l.quantity) || 0,
+          variant: (l.item?.variation_attributes ?? []).map(a => a.value_name).filter(Boolean).join(' / ') })
       }
-      groups.set(id, g)
+      groups.set(key, g)
     }
     const photos = new Map((await catalog(account).catch(() => [])).map(c => [c.id, c.thumb]))
-    const want = state === 'entregar' ? 'printed' : 'ready_to_print'
     const rows = []
     for (const g of groups.values()) {
-      const s = await shipment(account, g.shipment)
-      if (!printable(s) || s.substatus !== want) continue
-      rows.push({ ...g, lines: g.lines.map(l => ({ ...l, thumb: photos.get(l.item) ?? '' })),
-        until: s.lead_time?.estimated_handling_limit?.date ?? s.shipping_option?.estimated_handling_limit?.date ?? null })
+      // Las entregadas se muestran sin consultar su envío: ya no cambian ni se imprimen.
+      const s = g.shipment && !g.delivered ? await shipment(account, g.shipment).catch(() => null) : null
+      const state = !g.shipment ? 'sin-envio' : g.delivered ? 'entregada' : !s ? 'desconocido'
+        : printable(s) ? (s.substatus === 'printed' ? 'entregar' : 'imprimir') : s.status
+      const { value, estimated } = net(account, g.orders)
+      rows.push({
+        shipment: g.shipment, orders: g.orders.map(o => String(o.id)), date: g.date, state,
+        logistic: String(s?.logistic?.type ?? s?.logistic_type ?? ''),
+        until: s?.lead_time?.estimated_handling_limit?.date ?? s?.shipping_option?.estimated_handling_limit?.date ?? null,
+        city: String(s?.receiver_address?.city?.name ?? s?.destination?.shipping_address?.city?.name ?? ''),
+        price: Math.round(g.orders.reduce((t, o) => t + (Number(o.total_amount) || 0), 0)), net: value, estimated,
+        lines: g.lines.map(l => ({ ...l, thumb: photos.get(l.item) ?? '' })),
+      })
     }
-    return { rows, more: total > 300 }
+    return { rows, more: total > 500, cutoff: await flexCutoff(account), printer: await printer(account), today: day(now()) }
   }
 
-  // PDF oficial de hasta 50 envíos en un solo pedido. Mercado Libre los marca como impresos al descargarlos.
-  async function pdf(account, ids) {
+  // Etiquetas oficiales de hasta 50 envíos en un solo pedido, en PDF o ZPL. Mercado Libre los marca como impresos al traerlos.
+  async function labels(account, ids, format) {
     const list = [...new Set(ids.map(String))]
     if (!list.length || list.length > 50 || list.some(id => !/^\d{1,20}$/.test(id))) fail('Elegí entre 1 y 50 envíos')
     for (const id of list) if (!printable(await shipment(account, id))) fail(`El envío ${id} ya no está listo para imprimir: actualizá la lista`)
-    const bytes = await ml(account, `/shipment_labels?shipment_ids=${list.join(',')}&response_type=pdf`, 'GET', undefined, undefined, true)
-    if (!bytes || bytes.length > 20e6 || bytes.subarray(0, 5).toString() !== '%PDF-') fail('Mercado Libre no devolvió un PDF de etiquetas')
-    for (const id of list) seen.delete(`${account}:${id}`) // ahora figuran impresas
-    log(`etiquetas · ${list.length} envío(s) de ${account}`)
-    return bytes
+    const zpl = format === 'zpl'
+    const bytes = await ml(account, `/shipment_labels?shipment_ids=${list.join(',')}&response_type=${zpl ? 'zpl2' : 'pdf'}`, 'GET', undefined, undefined, true)
+    if (!bytes?.length || bytes.length > 20e6) fail('Mercado Libre no devolvió las etiquetas')
+    const head = bytes.subarray(0, 5).toString()
+    if (!zpl && head !== '%PDF-') fail('Mercado Libre no devolvió un PDF de etiquetas')
+    for (const id of list) memo.delete(`envio:${account}:${id}`) // ahora figuran impresas
+    log(`etiquetas · ${list.length} envío(s) de ${account} · ${zpl ? 'ZPL' : 'PDF'}`)
+    if (!zpl) return { body: bytes, type: 'application/pdf', name: 'etiquetas.pdf' }
+    // El ZPL puede venir suelto o dentro de un ZIP.
+    return head.startsWith('PK') ? { body: bytes, type: 'application/zip', name: 'etiquetas-zpl.zip' } : { body: bytes, type: 'text/plain; charset=utf-8', name: 'etiquetas.zpl' }
   }
 
   // Contenido de la sección; el resto lo arma archivos/app.js. Las pestañas de cuenta las pone el portal.
   const page = account => `<link rel="stylesheet" href="/panel/etiquetas/archivos/${version}/etiquetas.css">
-<h1>Etiquetas</h1>
-<p class="bajada">Elegí los envíos, acomodá cuántas etiquetas entran en cada hoja A4 y mandalas a la impresora, desde la PC o el celular.</p>
+<h1>Ventas y etiquetas</h1>
 ${account ? `<div id="etiquetas" data-cuenta="${account}"><p class="caja">Cargando…</p></div>
 <script type="module" src="/panel/etiquetas/archivos/${version}/app.js"></script>` : '<p class="caja">Conectá una cuenta de Mercado Libre en Stock dinámico → Cuentas.</p>'}`
 
@@ -110,21 +168,22 @@ ${account ? `<div id="etiquetas" data-cuenta="${account}"><p class="caja">Cargan
   const asData = e => { throw Object.assign(e, { status: e.status ?? 400 }) }
   const mine = account => { try { return account() } catch (e) { throw Object.assign(e, { status: 404 }) } }
   return {
-    id: 'etiquetas', title: 'Etiquetas',
+    id: 'etiquetas', title: 'Ventas y etiquetas',
     page: (params, { shown }) => page(shown?.id),
     async route({ method, path, form, params, account, headers }) {
       if (method === 'GET' && path.startsWith('/panel/etiquetas/archivos/')) {
         const file = await asset(path.slice('/panel/etiquetas/archivos/'.length), /gzip/.test(headers['accept-encoding'] ?? ''))
         return file ? { body: file.body, type: file.type, headers: { 'Cache-Control': 'private, max-age=31536000, immutable', ...(file.gzip ? { 'Content-Encoding': 'gzip' } : {}) } } : { status: 404 }
       }
-      if (method === 'GET' && path === '/panel/etiquetas/envios') {
-        const data = await pending(mine(account), params.get('estado') ?? '').catch(asData)
+      if (method === 'GET' && path === '/panel/etiquetas/ventas') {
+        const today = day(now())
+        const data = await sales(mine(account), params.get('desde') || today, params.get('hasta') || today).catch(asData)
         return { body: JSON.stringify(data), type: 'application/json; charset=utf-8' }
       }
-      // El PDF oficial de los envíos elegidos (POST: Mercado Libre los marca como impresos).
+      // Las etiquetas de los envíos elegidos (POST: Mercado Libre los marca como impresos).
       if (method === 'POST' && path === '/panel/etiquetas/pdf') {
-        const bytes = await pdf(mine(account), form.getAll('envio')).catch(asData)
-        return { body: bytes, type: 'application/pdf', headers: { 'Content-Disposition': 'inline; filename="etiquetas.pdf"' } }
+        const file = await labels(mine(account), form.getAll('envio'), form.get('formato')).catch(asData)
+        return { body: file.body, type: file.type, headers: { 'Content-Disposition': `${file.type === 'application/pdf' ? 'inline' : 'attachment'}; filename="${file.name}"` } }
       }
       return null
     },

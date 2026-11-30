@@ -54,12 +54,26 @@ export async function extract(bytes, { name = 'PDF', key = 'archivo' } = {}) {
 const prepare = (labels, products) => labels.map(l => l.nativeProducts && !products && l.guide ? { ...l, crop: l.guide.crop, height: l.guide.height } : l)
 export const plan = (labels, perSheet, settings = {}) => layout(prepare(labels, settings.includeProducts), perSheet, settings)
 
+// Térmica: una etiqueta por rótulo de 10 × 15 cm, de pie; las acostadas se giran y todas se achican sólo si no entran.
+export const ROTULO = { width: 100 * MM, height: 150 * MM }
+export function planThermal(labels, settings = {}) {
+  const m = 2 * MM, w = ROTULO.width - 2 * m, h = ROTULO.height - 2 * m
+  const pages = prepare(labels, settings.includeProducts).map((label, index) => {
+    const turn = label.width > label.height ? 90 : 0
+    const lw = turn ? label.height : label.width, lh = turn ? label.width : label.height
+    const scale = Math.min(1, w / lw, h / lh), width = lw * scale, height = lh * scale
+    return [{ label, index, scale, turn, width, height, x: (ROTULO.width - width) / 2, y: (ROTULO.height - height) / 2 }]
+  })
+  return { pages, size: ROTULO, minScale: pages.length ? Math.min(...pages.map(p => p[0].scale)) : 1 }
+}
+
 export async function compose(labels, perSheet, settings = {}) {
-  const result = plan(labels, perSheet, settings)
+  const result = settings.thermal ? planThermal(labels, settings) : plan(labels, perSheet, settings)
+  const sheet = settings.thermal ? ROTULO : A4
   const { PDFDocument, degrees, pushGraphicsState, popGraphicsState, concatTransformationMatrix } = await PDFLib()
   const output = await PDFDocument.create(), sources = new Map()
   for (const items of result.pages) {
-    const page = output.addPage([A4.width, A4.height])
+    const page = output.addPage([sheet.width, sheet.height])
     for (const p of items) {
       const label = p.label
       let source = sources.get(label.bytes)
@@ -72,7 +86,7 @@ export async function compose(labels, perSheet, settings = {}) {
       if (p.turn) page.pushOperators(popGraphicsState())
     }
   }
-  output.setTitle('Etiquetas A4'); output.setProducer('Panel de Master Pet · composición de originales')
+  output.setTitle(settings.thermal ? 'Etiquetas 10 × 15' : 'Etiquetas A4'); output.setProducer('Panel de Master Pet · composición de originales')
   return { bytes: await output.save(), plan: result }
 }
 

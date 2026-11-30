@@ -1,3 +1,10 @@
-# Etiquetas
+# Ventas y etiquetas
 
-Los envíos para imprimir o entregar, con foto, producto y cantidad. Trae las etiquetas oficiales de varios envíos juntos (`/shipment_labels`, por POST: Mercado Libre las marca como impresas) y las acomoda en A4 en el navegador (1 a 20 por hoja), con una hoja en miniatura que se reacomoda, la vista previa real, **Imprimir** y **Compartir PDF**. En el celular es un paso por pantalla. Las bibliotecas de PDF (pdf.js y pdf-lib, en `archivos/lib`, con sus licencias) se sirven comprimidas sólo en esta sección.
+Las ventas de un período por cuenta, como en Mercado Libre, y sus etiquetas oficiales para imprimir.
+
+- **Cabecera:** el próximo corte del día con lo que falta (el de Flex sale de la suscripción Flex de la cuenta en Mercado Libre; si no hay, el plazo de despacho más cercano) y el resumen del período: ventas, unidades y lo que te queda neto.
+- **Filtros:** hoy, ayer, 7 días o un rango de hasta 31 días; y para imprimir, para entregar o todas, con la cantidad de cada una.
+- **Cada venta:** foto, Flex o el tipo de envío, unidades, ciudad, «entregar / despachar hoy antes de las X» (`estimated_handling_limit` del envío), precio y lo que te queda. El neto sale de Inicio cuando ya leyó la facturación de la venta; si no, se estima con la comisión de la venta y se marca «aprox.».
+- **Impresión:** las elegidas, en **hoja A4** (1 a 20 por hoja; 3 es el tamaño oficial), **térmica 10 × 15** (una por rótulo) o **Zebra** (el ZPL de Mercado Libre, para descargar). Arranca en térmica si la cuenta tiene una impresora térmica elegida en Mercado Libre. Mercado Libre marca las etiquetas como impresas al traerlas.
+
+El armado del PDF y la impresión pasan en el navegador con pdf.js y pdf-lib (en `archivos/lib`, con sus licencias), que se sirven comprimidos sólo en esta sección. Sin animaciones, por pedido del dueño.

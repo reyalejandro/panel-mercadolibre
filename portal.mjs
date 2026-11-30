@@ -727,7 +727,7 @@ export async function smtpSend({ host, port = 465, user, pass, from, helo = 'loc
 
 // Bloques que usa el portal si nadie configuró otros: los de este repo, en su versión publicada.
 export const officialBlocks = ['inicio', 'stock', 'precios', 'etiquetas']
-  .map(name => ({ repo: 'reyalejandro/panel-mercadolibre', ref: 'v1.0.3', path: 'bloques/' + name }))
+  .map(name => ({ repo: 'reyalejandro/panel-mercadolibre', ref: 'v1.0.4', path: 'bloques/' + name }))
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const env = process.env
