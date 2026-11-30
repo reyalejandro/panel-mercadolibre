@@ -26,14 +26,14 @@ const int = (v, min, max) => {
 const RESERVED = new Set(['ajustes', 'conectar', 'oauth', 'secciones', 'bloques', 'cuenta'])
 
 export async function portal(cfg) {
-  const { database, publicUrl, appId, clientSecret, callbackKey, panelPassword, secretKey, editorKey = null, channelKey = null,
+  const { database, publicUrl, appId, clientSecret, callbackKey, panelPassword, secretKey, editorKey = null, channelKey = null, channelAccount = null,
     api = 'https://api.mercadolibre.com', auth = 'https://auth.mercadolibre.com.ar',
     github = { api: 'https://api.github.com', raw: 'https://raw.githubusercontent.com' }, owner = 'reyalejandro', blocks = [],
     smtp = null, sendMail = smtpSend, now = Date.now, log = console.log, spacing = 650, restart = () => process.exit(0) } = cfg
   if (!database || !/^\d{1,20}$/.test(String(appId)) || !clientSecret || !hex64.test(callbackKey ?? '') ||
     !hex64.test(secretKey ?? '') || callbackKey === secretKey || String(panelPassword ?? '').length < 12 ||
     (editorKey !== null && (!hex64.test(editorKey) || [callbackKey, secretKey].includes(editorKey))) ||
-    (channelKey !== null && (!hex64.test(channelKey) || [callbackKey, secretKey, editorKey].includes(channelKey)))) {
+    (channelKey !== null && (!hex64.test(channelKey) || [callbackKey, secretKey, editorKey].includes(channelKey) || !/^\d{1,20}$/.test(channelAccount ?? '')))) {
     throw new Error('Configuración incompleta del portal')
   }
   const origin = new URL(publicUrl).origin
@@ -230,7 +230,7 @@ export async function portal(cfg) {
   // El repo se baja una vez por versión fija (tag o commit) y queda guardado al lado de la base;
   // si GitHub no responde, se usa la copia ya bajada. Para desarrollar, un bloque puede ser una carpeta local: { "dir": "bloques/nuevo" }.
   const mlUrgent = (account, path, method = 'GET', body, version, bytes = false) => ml(account, path, method, body, version, bytes, true)
-  const ctx = { db, ml, mlUrgent, itemsByIds, catalog, setting, save, tx, now, log, notify, esc, int, norm, origin, date, dayMonth, queue, accounts, mailReady: !!smtp }
+  const ctx = { db, ml, mlUrgent, itemsByIds, catalog, setting, save, tx, now, log, notify, esc, int, norm, origin, date, dayMonth, queue, accounts, channelAccount, mailReady: !!smtp }
   const store = join(dirname(resolve(database)), 'bloques')
   const sources = () => { try { const saved = JSON.parse(setting('bloques', 'null')); return Array.isArray(saved) ? saved : blocks } catch { return blocks } }
   const repoName = new RegExp(`^${owner.replace(/[^\w-]/g, '')}/[\\w.-]{1,100}$`)
@@ -347,7 +347,7 @@ export async function portal(cfg) {
         if (!sameText(req.headers.authorization ?? '', 'Bearer ' + channelKey)) return send(401)
         let data = null
         try { data = raw ? JSON.parse(raw) : null } catch { return send(400, '{"error":"JSON inválido"}', 'application/json') }
-        const answer = await loaded.get(/^\/canal\/([a-z]{2,20})\//.exec(url.pathname)?.[1])?.channel?.({ method: req.method, path: url.pathname, data })
+        const answer = await loaded.get(/^\/canal\/([a-z]{2,20})\//.exec(url.pathname)?.[1])?.channel?.({ method: req.method, path: url.pathname, data, account: channelAccount })
         if (!answer) return send(404)
         return send(answer.status ?? 200, JSON.stringify(answer.body), 'application/json')
       }
@@ -727,14 +727,15 @@ export async function smtpSend({ host, port = 465, user, pass, from, helo = 'loc
 
 // Bloques que usa el portal si nadie configuró otros: los de este repo, en su versión publicada.
 export const officialBlocks = ['inicio', 'stock', 'precios', 'etiquetas']
-  .map(name => ({ repo: 'reyalejandro/panel-mercadolibre', ref: 'v1.0.2', path: 'bloques/' + name }))
+  .map(name => ({ repo: 'reyalejandro/panel-mercadolibre', ref: 'v1.0.3', path: 'bloques/' + name }))
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const env = process.env
   const service = await portal({
     database: env.STOCK_DATABASE, publicUrl: env.STOCK_PUBLIC_URL, appId: env.ML_APP_ID, clientSecret: env.ML_CLIENT_SECRET,
     callbackKey: env.STOCK_CALLBACK_KEY, panelPassword: env.STOCK_PANEL_PASSWORD, secretKey: env.STOCK_SECRET_KEY,
-    editorKey: env.STOCK_EDITOR_KEY || null, channelKey: env.STOCK_CANAL_KEY || null, owner: env.BLOQUES_DUENO || 'reyalejandro',
+    editorKey: env.STOCK_EDITOR_KEY || null, channelKey: env.STOCK_CANAL_KEY || null, channelAccount: env.STOCK_CANAL_CUENTA || null,
+    owner: env.BLOQUES_DUENO || 'reyalejandro',
     // BLOQUES: lista JSON de { "repo": "dueño/nombre", "ref": "v1.0.0" } o { "dir": "carpeta local" }.
     blocks: env.BLOQUES ? JSON.parse(env.BLOQUES) : officialBlocks,
     smtp: env.SMTP_USER && env.SMTP_PASS ? { host: env.SMTP_HOST || 'smtp.gmail.com', port: Number(env.SMTP_PORT || 465),

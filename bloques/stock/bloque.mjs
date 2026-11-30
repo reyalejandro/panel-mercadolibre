@@ -113,8 +113,8 @@ export default function stock(ctx) {
     return false
   }
   // Familia conectada a Fixy: sus ingresos (también las devoluciones que llegan al depósito) los suma Fixy.
-  // Cada cuenta lee su propia cuenta de Fixy: FIXY_API_TOKEN_<cuenta>, o FIXY_API_TOKEN para todas.
-  const fixyToken = account => process.env[`FIXY_API_TOKEN_${account}`] || process.env.FIXY_API_TOKEN
+  // En instalaciones con canal web, cada vendedor necesita su propio token de Fixy.
+  const fixyToken = account => process.env[`FIXY_API_TOKEN_${account}`] || (ctx.channelAccount ? undefined : process.env.FIXY_API_TOKEN)
   const viaFixy = groupId => !!fixyToken(groupRow.get(groupId)?.account) &&
     !!q('SELECT 1 FROM listings l JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1').get(groupId)
   async function creditReturn(account, orderId, partial = null) {
@@ -286,19 +286,22 @@ export default function stock(ctx) {
   // SKU de los padres (×1) con stock cargado: el de Fixy, que comparten la tienda web y la cuenta de Mercado Libre.
   const parents = q("SELECT DISTINCT l.sku, l.group_id, g.account, g.stock FROM listings l JOIN groups g ON g.id=l.group_id WHERE l.factor=1 AND l.sku<>'' AND g.loaded_at>0")
   // Un SKU padre de una sola familia (si está en varias, no se sabe a cuál descontar).
-  const single = () => {
-    const rows = parents.all()
+  const single = account => {
+    const rows = parents.all().filter(r => r.account === account)
     return rows.filter(r => rows.filter(x => x.sku === r.sku).length === 1)
   }
 
   // Canal web (/canal/stock/...): la tienda vende del mismo stock. Cada venta queda en `sales` como «web:<pedido>»,
   // con la misma regla que las de Mercado Libre: una sola vez por pedido y la cancelación vuelve una sola vez.
   // La tienda cancela sólo lo que no salió del depósito; lo que vuelve después lo suma Fixy al ingresarlo.
-  async function channel({ method, path, data }) {
+  async function channel({ method, path, data, account }) {
+    if (!q('SELECT 1 FROM accounts WHERE id=? AND active=1').get(account)) {
+      return { status: 503, body: { error: 'Cuenta del canal sin conexión activa' } }
+    }
     // Saldo por SKU y los pedidos web anotados en los últimos 40 días: la tienda reenvía sólo lo que falta.
-    if (method === 'GET' && path === '/canal/stock/saldo') return { body: { saldos: single().map(r => ({ sku: r.sku, stock: r.stock })),
-      pedidos: q("SELECT substr(order_id, 5) AS pedido, MIN(returned)=1 AS cancelado FROM sales WHERE order_id LIKE 'web:%' AND at >= ? GROUP BY order_id ORDER BY MIN(at)")
-        .all(now() - 40 * 86400000).map(r => ({ pedido: r.pedido, cancelado: !!r.cancelado })) } }
+    if (method === 'GET' && path === '/canal/stock/saldo') return { body: { saldos: single(account).map(r => ({ sku: r.sku, stock: r.stock })),
+      pedidos: q("SELECT substr(order_id, 5) AS pedido, MIN(returned)=1 AS cancelado FROM sales WHERE account=? AND order_id LIKE 'web:%' AND at >= ? GROUP BY order_id ORDER BY MIN(at)")
+        .all(account, now() - 40 * 86400000).map(r => ({ pedido: r.pedido, cancelado: !!r.cancelado })) } }
     if (method !== 'POST' || !['/canal/stock/venta', '/canal/stock/cancelacion'].includes(path)) return null
     const sale = path.endsWith('/venta')
     const pedido = String(data?.pedido ?? '')
@@ -310,12 +313,12 @@ export default function stock(ctx) {
     const order = 'web:' + pedido
     const touched = []
     if (sale) {
-      const bySku = new Map(single().map(r => [r.sku, r.group_id]))
+      const bySku = new Map(single(account).map(r => [r.sku, r.group_id]))
       const units = new Map()
       for (const i of items) if (bySku.has(i.sku)) units.set(bySku.get(i.sku), (units.get(bySku.get(i.sku)) ?? 0) + i.unidades)
       tx(() => {
         // Ya registrada (también si se canceló): no vuelve a descontar.
-        if (q('SELECT 1 FROM sales WHERE order_id=?').get(order)) return
+        if (q('SELECT 1 FROM sales WHERE account=? AND order_id=?').get(account, order)) return
         for (const [groupId, n] of units) {
           const g = groupRow.get(groupId)
           if (!g) continue
@@ -329,12 +332,12 @@ export default function stock(ctx) {
       })
     } else {
       tx(() => {
-        for (const s of q('SELECT group_id, units FROM sales WHERE order_id=? AND returned=0').all(order)) {
-          q('UPDATE sales SET returned=1 WHERE order_id=? AND group_id=?').run(order, s.group_id)
+        for (const s of q('SELECT group_id, before-after AS debitado FROM sales WHERE account=? AND order_id=? AND returned=0').all(account, order)) {
+          q('UPDATE sales SET returned=1 WHERE account=? AND order_id=? AND group_id=?').run(account, order, s.group_id)
           const g = groupRow.get(s.group_id)
           if (!g) continue
-          q('UPDATE groups SET stock=stock+? WHERE id=?').run(s.units, g.id)
-          log(`venta ${order} · cancelada sin despachar · ${g.name} · +${s.units} u · stock ${g.stock} → ${g.stock + s.units}`)
+          q('UPDATE groups SET stock=stock+? WHERE id=?').run(s.debitado, g.id)
+          log(`venta ${order} · cancelada sin despachar · ${g.name} · +${s.debitado} u · stock ${g.stock} → ${g.stock + s.debitado}`)
           touched.push(g.id)
         }
       })
@@ -585,7 +588,7 @@ export default function stock(ctx) {
         <label class="check"><input type="checkbox" name="todas_aviso"> Mismo aviso por correo para todas</label><input name="aviso_todas" type="number" min="0" placeholder="con">
       </div>
       <div class="tabla"><table><tr><th>Familia</th><th>Cargado</th><th>Ahora</th><th>Disponible para vender</th><th>Avisarme por correo con</th></tr>
-      ${groups.map(g => `<tr><td>${esc(g.name)}${process.env.FIXY_API_TOKEN ? q("SELECT DISTINCT l.sku, f.seen FROM listings l LEFT JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1 AND l.sku<>''").all(g.id)
+      ${groups.map(g => `<tr><td>${esc(g.name)}${fixyToken(g.account) ? q("SELECT DISTINCT l.sku, f.seen FROM listings l LEFT JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1 AND l.sku<>''").all(g.id)
         .map(s => `<small>Fixy ${esc(s.sku)}: ${s.seen ?? 'sin leer'}</small>`).join('') : ''}${g.problem ? '<small class="aviso">Revisar abajo</small>' : ''}</td>
         <td>${g.loaded}<small>${date(g.loaded_at)}</small></td><td><b>${g.stock}</b><small>${g.loaded_at && g.loaded >= g.stock ? `${g.loaded - g.stock} vendidas` : ''}</small></td>
         <td><input name="disp_${g.id}" type="number" min="0" placeholder="${g.stock}"></td>

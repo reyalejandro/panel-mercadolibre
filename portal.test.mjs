@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { createServer as createTcp, connect as tcpConnect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
@@ -458,9 +459,10 @@ test('canal web: venta y cancelación una sola vez, saldo por SKU y Fixy con el 
   const base = `http://127.0.0.1:${port}`
   const service = await portal({
     database: join(dir, 'stock.db'), publicUrl: base, appId: '555', clientSecret: 'secreto', callbackKey: 'c'.repeat(64),
-    panelPassword: 'contraseña-de-prueba', secretKey: 'd'.repeat(64), channelKey: 'f'.repeat(64),
+    panelPassword: 'contraseña-de-prueba', secretKey: 'd'.repeat(64), channelKey: 'f'.repeat(64), channelAccount: '7',
     api: `http://127.0.0.1:${await listen(ml.server)}`, auth: 'https://auth.example.invalid', log: line => logs.push(line), spacing: 0, blocks: localBlocks, restart: () => {},
   })
+  const other = new DatabaseSync(join(dir, 'stock.db'))
   await new Promise(ok => service.server.listen(port, '127.0.0.1', ok))
   const authz = 'Basic ' + Buffer.from('x:contraseña-de-prueba').toString('base64')
   const panel = (path, fields) => fetch(base + path, fields ? { method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
@@ -489,13 +491,19 @@ test('canal web: venta y cancelación una sola vez, saldo por SKU y Fixy con el 
     await service.idle()
     const shown = () => [ml.items.MLA1.available_quantity, ml.items.MLA2.available_quantity]
     assert.deepEqual(shown(), [20, 10])
+    other.exec(`
+      INSERT INTO accounts(id, name, tokens, checked_until) VALUES('8', 'Otra tienda', X'00', 0);
+      INSERT INTO groups(id, account, name, stock, loaded, loaded_at) VALUES(2, '8', 'Otra familia', 99, 99, 1);
+      INSERT INTO listings(account, item, group_id, factor, sku) VALUES('8', 'MLA9', 2, 1, '1656F-MAX'), ('8', 'MLA10', 2, 1, 'SKU-OTRA');
+    `)
+    other.prepare("INSERT INTO sales(account, order_id, group_id, group_name, units, before, after, at) VALUES('8','web:order_01',2,'Otra familia',1,100,99,?)").run(Date.now())
 
     // Sin la clave del canal no se lee ni se descuenta nada.
     assert.equal((await canal('saldo', null, 'e'.repeat(64))).status, 401)
     assert.deepEqual((await canal('saldo')).body, { saldos: [{ sku: '1656F-MAX', stock: 20 }], pedidos: [] })
 
     // Venta web: baja el stock de la familia y los avisos; repetirla no descuenta otra vez. Lo que no tiene familia se ignora.
-    const venta = { pedido: 'order_01', items: [{ sku: '1656F-MAX', unidades: 4 }, { sku: 'SIN-FAMILIA', unidades: 1 }] }
+    const venta = { pedido: 'order_01', items: [{ sku: '1656F-MAX', unidades: 4 }, { sku: 'SKU-OTRA', unidades: 1 }] }
     assert.deepEqual(await canal('venta', venta), { status: 200, body: { aplicado: true } })
     assert.deepEqual(shown(), [16, 8])
     assert.deepEqual(await canal('venta', venta), { status: 200, body: { aplicado: false } })
@@ -514,10 +522,16 @@ test('canal web: venta y cancelación una sola vez, saldo por SKU y Fixy con el 
     assert.deepEqual((await canal('saldo')).body.pedidos, [{ pedido: 'order_01', cancelado: true }])
     assert.deepEqual(await canal('venta', venta), { status: 200, body: { aplicado: false } })
     assert.deepEqual(shown(), [20, 10])
+    assert.equal(other.prepare('SELECT stock FROM groups WHERE id=2').get().stock, 99)
+    assert.equal(other.prepare("SELECT returned FROM sales WHERE account='8'").get().returned, 0)
+    other.exec("DELETE FROM sales WHERE account='8'; DELETE FROM accounts WHERE id='8'")
 
     // Fixy con el token de la cuenta (FIXY_API_TOKEN_<cuenta>), no el general: el despacho de una venta web
     // no descuenta otra vez y lo que entra al depósito suma.
-    Object.assign(process.env, { FIXY_API_TOKEN: 'token-suplify', FIXY_API_TOKEN_7: 'token-masterpet', FIXY_API_URL: `http://127.0.0.1:${await listen(fixy.server)}` })
+    Object.assign(process.env, { FIXY_API_TOKEN: 'token-suplify', FIXY_API_URL: `http://127.0.0.1:${await listen(fixy.server)}` })
+    await service.blocks.get('stock').round()
+    assert.deepEqual(fixy.tokens, [])
+    process.env.FIXY_API_TOKEN_7 = 'token-masterpet'
     await service.blocks.get('stock').round()
     assert.deepEqual(fixy.tokens, ['token-masterpet'])
     await canal('venta', { pedido: 'order_03', items: [{ sku: '1656F-MAX', unidades: 4 }] })
@@ -528,7 +542,14 @@ test('canal web: venta y cancelación una sola vez, saldo por SKU y Fixy con el 
     fixy.stock = 56
     await service.blocks.get('stock').round()
     assert.deepEqual(shown(), [26, 13])
+
+    // Una venta que llega cuando ya falta mercadería sólo devuelve lo que llegó a descontar.
+    await canal('venta', { pedido: 'order_04', items: [{ sku: '1656F-MAX', unidades: 30 }] })
+    assert.deepEqual(shown(), [0, 0])
+    await canal('cancelacion', { pedido: 'order_04' })
+    assert.deepEqual(shown(), [26, 13])
   } finally {
+    other.close()
     delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_TOKEN_7; delete process.env.FIXY_API_URL
     fixy.server.close()
     await service.close().catch(() => {})

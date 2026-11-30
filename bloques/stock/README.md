@@ -17,8 +17,8 @@ Cada venta de Mercado Libre baja el stock de su familia de publicaciones. El pad
   - exportar e importar;
   - descontado por día y últimas ventas.
 - **Correo:** avisa cuando una familia llega al número elegido.
-- **Fixy:** con `FIXY_API_TOKEN` (todas las cuentas) o `FIXY_API_TOKEN_<cuenta>` (una cuenta de Mercado Libre), lo que entra al depósito por el SKU del padre se suma a la familia. Los despachos no descuentan de nuevo: la venta ya descontó.
-- **Otro canal (tienda web), con `STOCK_CANAL_KEY`** y `Authorization: Bearer <clave>`:
+- **Fixy:** `FIXY_API_TOKEN_<cuenta>` asigna un depósito al vendedor correspondiente. Las instalaciones sin `STOCK_CANAL_CUENTA` admiten `FIXY_API_TOKEN` como valor general. Lo que entra al depósito por el SKU del padre se suma a la familia. Los despachos ya fueron descontados por la venta.
+- **Otro canal (tienda web), con `STOCK_CANAL_KEY` y `STOCK_CANAL_CUENTA`**. La cuenta identifica al vendedor cuyas familias y pedidos puede consultar o modificar el canal. Cada pedido usa `Authorization: Bearer <clave>`:
   - `GET /canal/stock/saldo`: `{ saldos: [{ sku, stock }], pedidos: [{ pedido, cancelado }] }`. Saldo por SKU del padre y los pedidos web anotados en los últimos 40 días.
   - `POST /canal/stock/venta` `{ pedido, items: [{ sku, unidades }] }`: descuenta una sola vez por pedido y actualiza los avisos. Los SKU sin familia se ignoran.
   - `POST /canal/stock/cancelacion` `{ pedido }`: devuelve las unidades una sola vez. Sólo para pedidos que no salieron del depósito; lo devuelto después lo suma Fixy.
