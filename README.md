@@ -28,7 +28,7 @@ navegador ──/panel/<id>──▶ portal (contraseña, pestañas de cuenta, b
 GitHub ──repo en un tag fijo──▶ portal (al arrancar; copia guardada si GitHub no responde) ──▶ bloques/<nombre>/bloque.mjs
 ```
 
-- **Cuentas:** los tokens se guardan cifrados con AES-256-GCM en SQLite. Sólo el portal renueva: el refresh token de Mercado Libre es de uso único. El editor de escritorio puede pedir el token vigente en `/editor/token`, con su propia clave.
+- **Cuentas:** los tokens se guardan cifrados con AES-256-GCM en SQLite. Sólo el portal renueva: el refresh token de Mercado Libre es de uso único.
 - **Ritmo:** todas las llamadas a Mercado Libre pasan por `ml()`, con 650 ms entre consultas y reintentos ante un 429. Las urgentes (`mlUrgent`, una venta que llegó por aviso) pasan antes que el trabajo de fondo.
 - **Página:** se ve bien en el celular (cada fila de tabla pasa a ser una tarjeta). Los formularios se mandan sin recargar y el aviso de Listo o Error aparece abajo a la derecha. El orden de las secciones se cambia con **Ordenar** y se guarda en el servidor.
 - **Seguridad:**
@@ -93,7 +93,6 @@ Un error lanzado vuelve como aviso. Si el error trae `status`, vuelve como texto
 | `ML_APP_ID`, `ML_CLIENT_SECRET` | Tu app de Mercado Libre Developers. Retorno: `<STOCK_PUBLIC_URL>/panel/oauth`; notificaciones: `<STOCK_PUBLIC_URL>/webhooks/mercadolibre/<STOCK_CALLBACK_KEY>` |
 | `STOCK_CALLBACK_KEY`, `STOCK_SECRET_KEY` | Dos claves hex de 64 caracteres distintas (`openssl rand -hex 32`) |
 | `STOCK_PANEL_PASSWORD` | Contraseña del panel (12 caracteres o más) |
-| `STOCK_EDITOR_KEY` | Opcional: clave hex para que un editor de escritorio pida el token |
 | `STOCK_CANAL_KEY` | Opcional: clave hex para que otro canal (una tienda web) venda del mismo stock por `/canal/stock/…` |
 | `FIXY_API_TOKEN`, `FIXY_API_TOKEN_<cuenta>` | Opcional: token de Fixy para todas las cuentas o para la cuenta de Mercado Libre con ese número |
 | `SMTP_USER`, `SMTP_PASS`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_NAME` | Opcional: casilla para los avisos (SMTP con TLS directo en el 465) |

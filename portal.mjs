@@ -26,14 +26,13 @@ const int = (v, min, max) => {
 const RESERVED = new Set(['ajustes', 'conectar', 'oauth', 'secciones', 'bloques', 'cuenta'])
 
 export async function portal(cfg) {
-  const { database, publicUrl, appId, clientSecret, callbackKey, panelPassword, secretKey, editorKey = null, channelKey = null, channelAccount = null,
+  const { database, publicUrl, appId, clientSecret, callbackKey, panelPassword, secretKey, channelKey = null, channelAccount = null,
     api = 'https://api.mercadolibre.com', auth = 'https://auth.mercadolibre.com.ar',
     github = { api: 'https://api.github.com', raw: 'https://raw.githubusercontent.com' }, owner = 'reyalejandro', blocks = [],
     smtp = null, sendMail = smtpSend, now = Date.now, log = console.log, spacing = 650, restart = () => process.exit(0) } = cfg
   if (!database || !/^\d{1,20}$/.test(String(appId)) || !clientSecret || !hex64.test(callbackKey ?? '') ||
     !hex64.test(secretKey ?? '') || callbackKey === secretKey || String(panelPassword ?? '').length < 12 ||
-    (editorKey !== null && (!hex64.test(editorKey) || [callbackKey, secretKey].includes(editorKey))) ||
-    (channelKey !== null && (!hex64.test(channelKey) || [callbackKey, secretKey, editorKey].includes(channelKey) || !/^\d{1,20}$/.test(channelAccount ?? '')))) {
+    (channelKey !== null && (!hex64.test(channelKey) || [callbackKey, secretKey].includes(channelKey) || !/^\d{1,20}$/.test(channelAccount ?? '')))) {
     throw new Error('Configuración incompleta del portal')
   }
   const origin = new URL(publicUrl).origin
@@ -331,15 +330,6 @@ export async function portal(cfg) {
           try { b.webhook?.({ topic: String(event.topic ?? ''), account, resource: String(event.resource ?? '') }) } catch (e) { log(`bloque ${b.id} · aviso · ${e.message}`) }
         }
         return
-      }
-
-      // El editor de la PC pide acá el token vigente: sólo el portal renueva la autorización.
-      if (req.method === 'GET' && url.pathname === '/editor/token' && editorKey) {
-        if (!sameText(req.headers.authorization ?? '', 'Bearer ' + editorKey)) return send(401)
-        const account = String(url.searchParams.get('cuenta') ?? '')
-        if (!q('SELECT 1 FROM accounts WHERE id=?').get(account)) return send(404, 'Cuenta no conectada en el servidor')
-        const t = await current(account)
-        return send(200, JSON.stringify({ access_token: t.access, user_id: account, expires_in: Math.floor((t.expires - now()) / 1000) }), 'application/json')
       }
 
       // Otro canal de venta (la tienda web) habla con un bloque con su propia clave: /canal/<bloque>/...
@@ -734,7 +724,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const service = await portal({
     database: env.STOCK_DATABASE, publicUrl: env.STOCK_PUBLIC_URL, appId: env.ML_APP_ID, clientSecret: env.ML_CLIENT_SECRET,
     callbackKey: env.STOCK_CALLBACK_KEY, panelPassword: env.STOCK_PANEL_PASSWORD, secretKey: env.STOCK_SECRET_KEY,
-    editorKey: env.STOCK_EDITOR_KEY || null, channelKey: env.STOCK_CANAL_KEY || null, channelAccount: env.STOCK_CANAL_CUENTA || null,
+    channelKey: env.STOCK_CANAL_KEY || null, channelAccount: env.STOCK_CANAL_CUENTA || null,
     owner: env.BLOQUES_DUENO || 'reyalejandro',
     // BLOQUES: lista JSON de { "repo": "dueño/nombre", "ref": "v1.0.0" } o { "dir": "carpeta local" }.
     blocks: env.BLOQUES ? JSON.parse(env.BLOQUES) : officialBlocks,

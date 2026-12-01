@@ -168,7 +168,7 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
   const logs = []
   const config = {
     database: join(dir, 'stock.db'), publicUrl: 'http://127.0.0.1:1', appId: '555', clientSecret: 'secreto',
-    callbackKey: 'c'.repeat(64), panelPassword: 'contraseña-de-prueba', secretKey: 'd'.repeat(64), editorKey: 'e'.repeat(64),
+    callbackKey: 'c'.repeat(64), panelPassword: 'contraseña-de-prueba', secretKey: 'd'.repeat(64),
     api: `http://127.0.0.1:${mlPort}`, auth: 'https://auth.example.invalid', now: () => clock,
     smtp: { host: 'smtp.example.invalid', user: 'u', pass: 'p', from: 'stock@example.com' },
     sendMail: async (smtp, to, subject) => { if (mailDown) throw new Error('caído'); assert.equal(smtp.helo, new URL(base).hostname); mails.push([to, subject]) }, log: line => logs.push(line), spacing: 0, blocks: localBlocks, restart: () => {},
@@ -309,14 +309,6 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     await service.blocks.get('stock').round()
     assert.equal(ml.refreshes, 1)
     assert.deepEqual(quantities(), { MLA1: 6, MLA4: 6, MLA2: 3, MLA3: 1 })
-
-    // El editor de la PC recibe el token vigente con su clave; no hay segunda renovación.
-    const borrow = (key, cuenta = '7') => fetch(`${base}/editor/token?cuenta=${cuenta}`, { headers: { Authorization: 'Bearer ' + key } })
-    assert.equal((await borrow('f'.repeat(64))).status, 401)
-    assert.equal((await borrow('e'.repeat(64), '8')).status, 404)
-    const lent = await (await borrow('e'.repeat(64))).json()
-    assert.deepEqual([lent.access_token, lent.user_id, lent.expires_in > 3600], ['a1', '7', true])
-    assert.equal(ml.refreshes, 1)
 
     // Un 429 de Mercado Libre se reintenta en vez de cortar la ronda.
     ml.busy = 2
