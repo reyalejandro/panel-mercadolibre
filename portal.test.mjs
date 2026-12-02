@@ -670,6 +670,27 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
     assert.match(page, /id="prod-U1"/)
     assert.doesNotMatch(page, /id="prod-U2"/, 'un producto con una sola opción no se iguala')
 
+    // Editor de precios: todos los productos (también los de una sola opción) en una tabla, como el de stock. El switch elige
+    // si se escribe el precio que ve el cliente o lo que queda después de los cargos de Mercado Libre (comisión y envío, sin impuestos).
+    assert.match(page, /name="nuevo:U2"/)
+    assert.match(page, /name="modo" value="ganancia"/)
+    const lote = await where(panel('/panel/precios/editor', { cuenta: '7', modo: 'ganancia', 'nuevo:U1': '15.000', 'nuevo:U3': '' }))
+    assert.match(lote, /^\/panel\/precios\?lote=/)
+    const vista = await (await panel(lote)).text()
+    assert.deepEqual(ml.pricePuts, [], 'calcular no escribe')
+    let objetivo = STEP; while (netOf(objetivo, 'gold_special', 0) < 1500000) objetivo += STEP
+    assert.equal(objetivo, 2100000, '$21.000 deja $15.060; $20.900 no llega')
+    assert.match(vista, new RegExp(`<b>${money(objetivo)}</b>`))
+    assert.match(vista, /Te queda \(cargos de Mercado Libre\)/)
+    assert.match(await where(panel('/panel/precios/editor', { cuenta: '7', modo: 'cliente' })), /error=Escribí al menos un precio/)
+    assert.match(await where(panel('/panel/precios/editor/aplicar', { lote: /name="lote" value="([^"]+)"/.exec(vista)[1] })), /ok=2 precio/)
+    assert.deepEqual(ml.pricePuts, [['MLA1', objetivo / 100], ['MLA4', cheapest(netOf(objetivo, 'gold_special', 20), 'gold_pro') / 100]])
+    // Precio al cliente: la principal queda con el precio escrito, sin redondear.
+    const cliente = await (await panel(await where(panel('/panel/precios/editor', { cuenta: '7', modo: 'cliente', 'nuevo:U1': '22.345' })))).text()
+    assert.match(cliente, /<b>\$22\.345<\/b>/)
+    ml.pricePuts = []
+    ml.prices = { MLA1: 18000, MLA4: 22000 }
+
     // Calcular no escribe nada; la opción en cuotas queda al menor precio que deja lo mismo que la principal.
     const plan = await where(panel('/panel/precios/calcular', { cuenta: '7', producto: 'U1', principal: 'MLA1', precio: '20.000' }))
     assert.match(plan, /^\/panel\/precios\?plan=/)

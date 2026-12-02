@@ -127,8 +127,9 @@ export default function precios(ctx) {
   }
 
   // Cálculo de sólo lectura: la principal a `price` (o a su precio actual) y cada opción al menor precio que deja lo mismo.
+  // Con `net`, la principal queda al menor precio que deja eso después de los cargos de Mercado Libre (comisión y envío, sin impuestos).
   const plans = new Map()
-  async function plan(account, product, main, price = null) {
+  async function plan(account, product, main, price = null, net = null) {
     if (!product) fail('Ese aviso no tiene opciones de compra')
     const ids = (await catalog(account)).filter(c => c.product === product && !c.variation).map(c => c.id)
     if (!ids.includes(main)) fail('La principal tiene que ser una de las opciones de compra del producto')
@@ -137,6 +138,10 @@ export default function precios(ctx) {
     const tax = await taxes(account)
     const first = items.find(i => i.id === main)
     const head = await prepare(account, first, tax.bp).catch(e => fail(`La principal ${e.message}`))
+    if (net !== null) {
+      const mlOnly = async p => { const r = await head.quote(p); return { ...r, net: r.price - r.fee - r.shipping, rate: r.rate + tax.bp / 10000 } }
+      price = (await findPrice(net, mlOnly, head.current)).price
+    }
     const target = await head.quote(price ?? head.current)
     const rows = [{ item: main, title: first.title, type: first.listing_type_id, tag: head.tag, main: true, current: head.current, next: target.price, ...target, excess: 0 }]
     for (const it of items.filter(i => i.id !== main)) {
@@ -195,6 +200,19 @@ export default function precios(ctx) {
     ].join('\n')).catch(e => log(`correo de precios no enviado · ${e.message}`))
   }
 
+  // Principal de un producto: la elegida, si no la Clásica, si no la primera.
+  const mainOf = (account, product, members) => q('SELECT main FROM price_rules WHERE account=? AND product=?').get(account, product)?.main
+    ?? members.find(m => m.type === 'gold_special')?.id ?? members[0].id
+  const productsOf = async account => {
+    const groups = new Map()
+    for (const c of await catalog(account)) if (c.product && !c.variation) groups.set(c.product, [...(groups.get(c.product) ?? []), c])
+    return groups
+  }
+
+  // Editor de precios: varios productos a la vez, como las cantidades de stock. Cada uno se calcula como «Calcular»
+  // y se aplica junto con los demás. El modo dice si lo escrito es el precio al cliente o lo que queda.
+  const batches = new Map()
+
   // Formulario: precio en pesos, con coma o punto para los centavos.
   const parsePrice = text => {
     const clean = String(text ?? '').trim().replace(/\$|\s/g, '').replace(/\.(?=\d{3}(\D|$))/g, '').replace(',', '.')
@@ -209,6 +227,42 @@ export default function precios(ctx) {
         const p = await plan(account(), String(f.get('producto') ?? ''), String(f.get('principal') ?? ''),
           f.get('precio')?.trim() ? parsePrice(f.get('precio')) : null)
         return { location: `/panel/precios?plan=${p.id}#prod-${encodeURIComponent(p.product)}` }
+      }
+      case '/panel/precios/editor': {
+        const id = account(), mode = f.get('modo') === 'ganancia' ? 'ganancia' : 'cliente'
+        const groups = await productsOf(id)
+        const results = []
+        for (const [k, v] of f) {
+          const product = /^nuevo:(.+)$/.exec(k)?.[1]
+          if (!product || !String(v).trim()) continue
+          const value = parsePrice(v)
+          const members = groups.get(product)
+          if (!members) { results.push({ product, error: 'ya no está en el catálogo' }); continue }
+          const main = mainOf(id, product, members)
+          try { results.push(await plan(id, product, main, mode === 'cliente' ? value : null, mode === 'ganancia' ? value : null)) } catch (e) {
+            results.push({ product, title: members.find(m => m.id === main)?.title ?? product, error: e.message })
+          }
+        }
+        if (!results.length) fail('Escribí al menos un precio nuevo')
+        for (const [key, b] of batches) if (now() - b.at > 900000) batches.delete(key)
+        const batch = { id: randomUUID(), account: id, mode, at: now(), results }
+        batches.set(batch.id, batch)
+        return { location: `/panel/precios?lote=${batch.id}#editor-${encodeURIComponent(id)}` }
+      }
+      case '/panel/precios/editor/aplicar': {
+        const b = batches.get(String(f.get('lote') ?? ''))
+        if (!b) fail('El cálculo venció o ya se aplicó: volvé a calcular')
+        if (now() - b.at > 900000) fail('El cálculo tiene más de 15 minutos: volvé a calcular')
+        batches.delete(b.id)
+        let done = 0
+        const errors = []
+        for (const p of b.results.filter(r => !r.error)) {
+          const r = await apply(p, b.mode === 'ganancia' ? 'editor: lo que te queda' : 'editor: precio al cliente')
+          done += r.done.length
+          errors.push(...r.errors)
+        }
+        if (errors.length) fail(`${done} precio(s) actualizado(s). Sin cambiar: ${errors.join(' · ')}`)
+        return { ok: done ? `${done} precio(s) actualizado(s) en Mercado Libre` : 'Los precios ya estaban así' }
       }
       case '/panel/precios/aplicar': {
         const p = plans.get(String(f.get('plan') ?? ''))
@@ -249,6 +303,38 @@ export default function precios(ctx) {
       const groups = new Map()
       for (const c of list) if (c.product && !c.variation) groups.set(c.product, [...(groups.get(c.product) ?? []), c])
       const products = [...groups].filter(([, members]) => members.length > 1)
+      const lot = batches.get(params.get('lote') ?? '')
+      const mode = lot?.account === a.id ? lot.mode : 'cliente'
+      const lotView = b => `<div class="caja"><h3>Así quedaría</h3><div class="tabla"><table><tr><th>Producto</th><th>Ahora</th><th>Nuevo</th><th>Te queda (cargos de Mercado Libre)</th><th>Otras opciones de compra</th></tr>
+        ${b.results.map(p => {
+          if (p.error) return `<tr><td data-l="">${esc(p.title ?? p.product)}</td><td colspan="4" class="aviso" data-l="">No se calcula: ${esc(p.error)}</td></tr>`
+          const r = p.rows[0], others = p.rows.slice(1)
+          return `<tr><td data-l="">${esc(r.title)}<small>${esc(r.item)} · ${esc(kind(r.type))} · principal</small></td><td data-l="Ahora">${pesos(r.current)}</td>
+            <td data-l="Nuevo"><b>${pesos(r.next)}</b>${r.next === r.current ? '<small>igual</small>' : ''}</td>
+            <td data-l="Te queda">${pesos(r.next - r.fee - r.shipping)}<small>comisión ${pesos(r.fee)} · envío ${pesos(r.shipping)}${r.tax ? ` · impuestos aparte ${pesos(r.tax)}` : ''}</small></td>
+            <td data-l="Otras opciones">${others.length ? `${others.filter(o => !o.error).map(o => `${esc(kind(o.type))}${o.tag ? ' (cuotas)' : ''}: ${pesos(o.current)} → <b>${pesos(o.next)}</b>`).join('<br>')}${others.filter(o => o.error).map(o => `<small class="aviso">${esc(o.item)}: ${esc(o.error)}</small>`).join('')}` : '—'}</td></tr>`
+        }).join('')}</table></div>
+        <form method="post" action="/panel/precios/editor/aplicar" onsubmit="return confirm('¿Cambiar estos precios en Mercado Libre?')"><input type="hidden" name="lote" value="${esc(b.id)}">
+          <button>Aplicar estos precios</button> <small>Vale 15 minutos. Las otras opciones de compra quedan con la misma ganancia que la principal.</small></form></div>`
+      const editor = `
+<details class="bloque" id="editor-${esc(a.id)}" open><summary><h2>Editor de precios · ${esc(a.name)}</h2></summary>
+  <form method="post" action="/panel/precios/editor" class="caja editor-precios"><input type="hidden" name="cuenta" value="${esc(a.id)}">
+    <fieldset class="modo-precio"><legend>Lo que escribís es</legend>
+      <label><input type="radio" name="modo" value="cliente" ${mode === 'cliente' ? 'checked' : ''}><span>El precio que ve el cliente</span></label>
+      <label><input type="radio" name="modo" value="ganancia" ${mode === 'ganancia' ? 'checked' : ''}><span>Lo que te queda</span></label></fieldset>
+    <p class="si-ganancia"><small>Lo que te queda = precio − comisión de Mercado Libre − envío que te cobra. No descuenta impuestos, mercadería ni otros gastos. Se busca el menor precio (de a $100) que deje al menos eso.</small></p>
+    <div class="tabla"><table><tr><th></th><th>Producto</th><th>Precio ahora</th><th><span class="si-cliente">Precio nuevo</span><span class="si-ganancia">Te queda nuevo</span></th></tr>
+    ${[...groups].sort(([, x], [, y]) => String(x[0].title).localeCompare(String(y[0].title))).map(([product, members]) => {
+      const main = mainOf(a.id, product, members), first = members.find(m => m.id === main) ?? members[0]
+      return `<tr><td class="foto">${first.thumb ? `<img src="${esc(first.thumb)}" alt="" loading="lazy">` : '<span class="sinfoto"></span>'}</td>
+        <td class="ancho" data-l="">${esc(first.title)}<small>${esc(first.id)} · ${esc(kind(first.type))}${members.length > 1 ? ` · +${members.length - 1} opción(es) de compra` : ''}</small></td>
+        <td data-l="Ahora">${first.price === undefined || first.price === null ? '—' : pesos(Math.round(first.price * 100))}</td>
+        <td data-l="Nuevo"><input name="nuevo:${esc(product)}" inputmode="decimal" placeholder="—" aria-label="Nuevo para ${esc(first.title)}"></td></tr>`
+    }).join('') || '<tr><td colspan="4">No hay productos en esta cuenta.</td></tr>'}
+    </table></div>
+    <button>Calcular</button> <small>No cambia nada en Mercado Libre hasta «Aplicar».</small></form>
+  ${lot?.account === a.id ? lotView(lot) : ''}
+</details>`
       const rules = new Map(q('SELECT * FROM price_rules WHERE account=?').all(a.id).map(r => [r.product, r]))
       const manual = setting(`impuestos:${a.id}`, '')
       const auto = JSON.parse(setting(`impuestos_auto:${a.id}`, 'null'))
@@ -263,7 +349,7 @@ export default function precios(ctx) {
         <form method="post" action="/panel/precios/aplicar" onsubmit="return confirm('¿Cambiar estos precios en Mercado Libre?')">
           <input type="hidden" name="plan" value="${esc(p.id)}"><button>Aplicar estos precios</button>
           <small>Vale 15 minutos. Impuestos: ${percent(p.tax.bp)} (${p.tax.source === 'manual' ? 'cargado a mano' : 'de las últimas ventas'}).</small></form>`
-      sections.push(`
+      sections.push(editor + `
 <details class="bloque" id="impuestos-${esc(a.id)}" open><summary><h2>Impuestos y retenciones de ${esc(a.name)}</h2></summary>
   <form method="post" action="/panel/precios/impuestos" class="caja fila"><input type="hidden" name="cuenta" value="${esc(a.id)}">
     <label>Porcentaje sobre el precio (vacío = calcularlo de las ventas)<input name="porcentaje" inputmode="decimal" value="${manual ? esc(String(Number(manual) / 100).replace('.', ',')) : ''}" placeholder="${auto ? esc(percent(auto.bp)) : 'automático'}"></label>
@@ -293,7 +379,7 @@ export default function precios(ctx) {
 </details>`)
     }
     const changes = q('SELECT * FROM price_log ORDER BY id DESC LIMIT 30').all()
-    return `<h1>Precios dinámicos</h1>
+    return `<style>${CSS}</style><h1>Precios dinámicos</h1>
 <p style="color:var(--suave)">Escribís el precio de la opción principal y las otras opciones de compra del mismo producto (otro tipo de publicación o cuotas) quedan con la misma ganancia: precio − cargo de Mercado Libre − envío − impuestos, redondeado hacia arriba a $100. Las variantes (10 y 80 paños, por ejemplo) son otro producto y no se tocan. Nada cambia sin «Aplicar», salvo los productos con «Automático».</p>
 ${sections.join('')}
 <details class="bloque" id="cambios-precio" open><summary><h2>Últimos cambios de precio</h2></summary><div class="caja tabla"><table><tr><th>Hora</th><th>Aviso</th><th>Precio</th><th>Por qué</th></tr>
@@ -324,3 +410,13 @@ ${changes.map(c => `<tr><td>${esc(date(c.at))}</td><td>${esc(c.title)}<small>${e
     for (const rule of q('SELECT account, main FROM price_rules WHERE auto=1').all()) await later(`precio ${rule.account}:${rule.main}`, () => changed(rule.account, rule.main))
   }
 }
+
+const CSS = `.modo-precio{display:inline-flex;border:1px solid var(--linea);border-radius:10px;padding:0;margin:0 0 10px;overflow:hidden;background:var(--papel)}
+.modo-precio legend{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+.modo-precio label{flex-direction:row;color:var(--suave);font-size:14px;cursor:pointer}
+.modo-precio input{position:absolute;opacity:0;pointer-events:none}
+.modo-precio span{padding:9px 16px;transition:background .15s,color .15s}
+.modo-precio input:checked+span{background:var(--acento);color:#fff}
+.modo-precio input:focus-visible+span{outline:2px solid var(--acento);outline-offset:-2px}
+.editor-precios td input{width:9em}
+.editor-precios:has([value=ganancia]:checked) .si-cliente,.editor-precios:not(:has([value=ganancia]:checked)) .si-ganancia{display:none}`
