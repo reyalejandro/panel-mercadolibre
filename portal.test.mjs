@@ -911,7 +911,9 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     const detail = (id, sub, amount, sale) => ({ charge_info: { detail_id: id, detail_sub_type: sub, detail_amount: amount, creation_date_time: '2026-11-15T10:00:00',
       transaction_detail: sub }, sales_info: sale ? [{ order_id: sale }] : [], shipping_info: {} })
     ml.periods = [{ key: '2026-11-01' }]
-    ml.accountDetails = [detail(1, 'PADS', 10000), detail(2, 'BPAD', 2000), detail(3, 'CVFV', 12924.95, 501)]
+    ml.accountDetails = [detail(1, 'PADS', 10000), detail(2, 'BPAD', 2000), detail(3, 'CVFV', 12924.95, 501),
+      { ...detail(4, 'CESM', 15999), charge_info: { ...detail(4, 'CESM', 15999).charge_info, transaction_detail: 'Cargo por mantenimiento de Mi página' } },
+      { ...detail(5, 'BESM', 15999), charge_info: { ...detail(5, 'BESM', 15999).charge_info, transaction_detail: 'Anulación del cargo por mantenimiento de Mi página' } }]
     await inicio.sync()
 
     // Costos: $3.600 por unidad de la familia, embalaje $1.815 por venta y monotributo $30.400 por mes.
@@ -923,7 +925,7 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     assert.equal(e.revenue, 11498720)
     // Lo que deja Mercado Libre: comisiones, cargos fijos, retenciones, envío drop-off y el 10 % del envío Flex desde el umbral (estimado).
     assert.equal(e.pocket, 11498720 - 1553710 - 1644000 - 7916 - (250000 - 49900) - 800000)
-    assert.deepEqual(e.cuenta.map(c => [c.name, c.value]), [['Publicidad Product Ads', 800000]], 'la anulación resta y el cargo de una venta no se cuenta dos veces')
+    assert.deepEqual(e.cuenta.map(c => [c.name, c.value]), [['Publicidad Product Ads', 800000], ['Mantenimiento de Mi página', 0]], 'la anulación resta en el mismo renglón y el cargo de una venta no se cuenta dos veces')
     assert.equal(e.fixyTotal, 825000, 'Lanús es GBA 1')
     assert.equal(e.cogs, 5 * 360000 + 2 * 360000)
     assert.equal(e.real, e.pocket - 825000 - 2520000 - 3 * 181500 - 3000000)

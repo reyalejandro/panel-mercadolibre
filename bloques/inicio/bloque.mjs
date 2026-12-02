@@ -124,7 +124,10 @@ export default function inicio(ctx) {
           for (const d of page?.results ?? []) {
             const c = d.charge_info ?? {}, sub = String(c.detail_sub_type ?? '')
             if (d.sales_info?.length || d.shipping_info?.shipping_id || !c.detail_id) continue
-            const name = { PADS: 'Publicidad Product Ads', BPAD: 'Publicidad Product Ads', CDLIT: 'Publicidad de seguidores' }[sub] ?? String(c.transaction_detail || sub)
+            // Cada anulación va en el mismo renglón que su cargo.
+            const text = String(c.transaction_detail || sub)
+            const name = /products? ads/i.test(text) || ['PADS', 'BPAD'].includes(sub) ? 'Publicidad Product Ads' : /seguidores/i.test(text) ? 'Publicidad de seguidores'
+              : /mi p[aá]gina/i.test(text) ? 'Mantenimiento de Mi página' : text.replace(/^Anulación del (cargo|costo) por /i, 'Cargo por ')
             // Las anulaciones (B…) vuelven: restan.
             q('INSERT INTO cargos_cuenta VALUES(?,?,?,?,?) ON CONFLICT(account, id) DO UPDATE SET amount=excluded.amount, name=excluded.name')
               .run(account, String(c.detail_id), Date.parse(String(c.creation_date_time).slice(0, 19) + '-03:00') || now(), name.slice(0, 80), (sub.startsWith('B') ? -1 : 1) * cents(c.detail_amount))
