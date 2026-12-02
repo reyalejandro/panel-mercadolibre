@@ -15,6 +15,7 @@ export default function inicio(ctx) {
     CREATE TABLE IF NOT EXISTS costos(id INTEGER PRIMARY KEY, name TEXT NOT NULL, amount INTEGER NOT NULL DEFAULT 0, per TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE IF NOT EXISTS costo_familia(group_id INTEGER PRIMARY KEY, unit_cost INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS zonas_fixy(place TEXT PRIMARY KEY, zone TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS cargos_cuenta(account TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, name TEXT NOT NULL, amount INTEGER NOT NULL, PRIMARY KEY(account, id));
   `)
   const q = sql => db.prepare(sql)
   const has = table => !!q("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)
@@ -30,12 +31,24 @@ export default function inicio(ctx) {
     }
   }
   // Zonas de Fixy por partido (propuesta comercial de Fixy). La Matanza se reparte entre GBA 1 y 2: se toma GBA 1.
+  // Mercado Libre informa a veces la localidad y no el partido: después de cada partido van sus localidades vistas en ventas.
   const ZONES = {
-    'GBA 1': ['Vicente López', 'San Martín', 'Tres de Febrero', 'La Matanza', 'Avellaneda', 'Lanús', 'Lomas de Zamora'],
-    'GBA 2': ['San Isidro', 'San Fernando', 'Tigre', 'Escobar', 'Pilar', 'José C. Paz', 'Malvinas Argentinas', 'San Miguel', 'Hurlingham', 'Ituzaingó',
-      'Morón', 'Moreno', 'Merlo', 'Ezeiza', 'Esteban Echeverría', 'Almirante Brown', 'Florencio Varela', 'Quilmes', 'Berazategui'],
-    'GBA 3': ['Zárate', 'Campana', 'Exaltación de la Cruz', 'Luján', 'General Rodríguez', 'General Las Heras', 'Marcos Paz', 'Cañuelas', 'San Vicente',
-      'Presidente Perón', 'Coronel Brandsen', 'La Plata', 'Ensenada', 'Berisso'],
+    'GBA 1': ['Vicente López', 'Florida', 'Florida Oeste', 'Olivos', 'Munro', 'Carapachay', 'La Lucila', 'Villa Martelli',
+      'San Martín', 'General San Martín', 'Villa Ballester', 'Villa Lynch', 'Villa Maipú', 'José León Suárez', 'San Andrés',
+      'Tres de Febrero', 'Caseros', 'Ciudadela', 'Santos Lugares', 'Villa Bosch', 'Martín Coronado',
+      'La Matanza', 'San Justo', 'Ramos Mejía', 'Isidro Casanova', 'González Catán', 'Laferrere', 'Villa Luzuriaga',
+      'Avellaneda', 'Villa Domínico', 'Wilde', 'Sarandí', 'Lanús', 'Remedios de Escalada', 'Valentín Alsina',
+      'Lomas de Zamora', 'Temperley', 'Banfield', 'Turdera'],
+    'GBA 2': ['San Isidro', 'Acassuso', 'Martínez', 'Beccar', 'Boulogne', 'San Fernando', 'Victoria',
+      'Tigre', 'Benavídez', 'Troncos del Talar', 'Rincón de Milberg', 'General Pacheco', 'Don Torcuato', 'El Talar', 'Nordelta',
+      'Escobar', 'Belén de Escobar', 'Pilar', 'Fátima', 'Villa Rosa', 'Zelaya', 'Del Viso', 'José C. Paz', 'José Clemente Paz',
+      'Malvinas Argentinas', 'Villa de Mayo', 'Los Polvorines', 'Grand Bourg', 'San Miguel', 'Bella Vista', 'Muñiz', 'Hurlingham',
+      'Ituzaingó', 'Villa Udaondo', 'Morón', 'Haedo', 'Castelar', 'El Palomar', 'Villa Sarmiento', 'Moreno', 'Merlo',
+      'San Antonio de Padua', 'Ezeiza', 'Aeropuerto Ezeiza', 'Tristán Suárez', 'Carlos Spegazzini', 'Canning',
+      'Esteban Echeverría', 'Monte Grande', 'Almirante Brown', 'Adrogué', 'Burzaco', 'Florencio Varela',
+      'Quilmes', 'Quilmes Oeste', 'Bernal', 'Bernal Este', 'Bernal Oeste', 'San Francisco Solano', 'Ezpeleta', 'Berazategui'],
+    'GBA 3': ['Zárate', 'Campana', 'Exaltación de la Cruz', 'Luján', 'Open Door', 'General Rodríguez', 'General Las Heras', 'Marcos Paz',
+      'Cañuelas', 'San Vicente', 'Presidente Perón', 'Coronel Brandsen', 'La Plata', 'Manuel B Gonnet', 'City Bell', 'Ensenada', 'Berisso'],
   }
   const placeKey = s => norm(s).replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim()
   const zoneOf = (city, state) => {
@@ -101,6 +114,26 @@ export default function inicio(ctx) {
         progress.done++
       }
     }
+    // Cargos de la cuenta que no son de una venta (publicidad, Mi página, reputación, percepciones), de la facturación de los dos
+    // últimos períodos, una vez por día. Los de cada venta ya llegan con su orden y su envío.
+    if (now() - Number(setting('cargos_cuenta_' + account, 0)) > 86400000) {
+      const periods = await ml(account, '/billing/integration/monthly/periods?group=ML&document_type=BILL&limit=2').catch(() => null)
+      for (const p of periods?.results ?? []) {
+        for (let offset = 0; ; offset += 1000) {
+          const page = await ml(account, `/billing/integration/periods/key/${p.key}/group/ML/details?document_type=BILL&limit=1000&offset=${offset}`).catch(() => null)
+          for (const d of page?.results ?? []) {
+            const c = d.charge_info ?? {}, sub = String(c.detail_sub_type ?? '')
+            if (d.sales_info?.length || d.shipping_info?.shipping_id || !c.detail_id) continue
+            const name = { PADS: 'Publicidad Product Ads', BPAD: 'Publicidad Product Ads', CDLIT: 'Publicidad de seguidores' }[sub] ?? String(c.transaction_detail || sub)
+            // Las anulaciones (B…) vuelven: restan.
+            q('INSERT INTO cargos_cuenta VALUES(?,?,?,?,?) ON CONFLICT(account, id) DO UPDATE SET amount=excluded.amount, name=excluded.name')
+              .run(account, String(c.detail_id), Date.parse(String(c.creation_date_time).slice(0, 19) + '-03:00') || now(), name.slice(0, 80), (sub.startsWith('B') ? -1 : 1) * cents(c.detail_amount))
+          }
+          if (offset + 1000 >= (page?.total ?? 0)) break
+        }
+      }
+      if (periods) save('cargos_cuenta_' + account, now())
+    }
     progress = { ...progress, running: false, at: now() }
   }
   const sync = () => background('inicio', async () => { for (const a of accounts()) await syncAccount(a.id).catch(e => log(`inicio · cuenta ${a.id} · ${e.message}`)) })
@@ -161,13 +194,15 @@ export default function inicio(ctx) {
     })
     const fees = { pct: sum(sales, s => s.fee_pct), fixed: sum(sales, s => s.fee_fixed), other: sum(sales, s => s.fee_other) }
     const taxes = sum(sales, s => s.taxes)
+    // Cargos de la cuenta (publicidad y otros): sólo en el total, no al buscar una venta.
+    const cuenta = words.length ? [] : q('SELECT name, SUM(amount) AS value FROM cargos_cuenta WHERE account=? AND at >= ? AND at < ? GROUP BY name ORDER BY value DESC').all(account, from, to)
     // Lo que deja Mercado Libre: lo cobrado menos sus cargos, el envío que cobra, retenciones, más lo que paga por Flex.
     const shipML = sum(sales, s => s.ship_seller - (s.kind === 'flex' ? s.mlPays : 0))
-    const pocket = revenue - fees.pct - fees.fixed - fees.other - taxes - shipML
+    const pocket = revenue - fees.pct - fees.fixed - fees.other - taxes - shipML - sum(cuenta, c => c.value)
     const fixyTotal = sum(sales, s => s.fixy)
     const cogs = sum(sales, s => s.cogs)
     const real = pocket - fixyTotal - cogs - sum(custom, c => c.value)
-    return { sales, shown, revenue, fees, taxes, shipML, pocket, fixyTotal, cogs, custom, real, missingZones, missingCost,
+    return { sales, shown, revenue, fees, taxes, shipML, cuenta, pocket, fixyTotal, cogs, custom, real, missingZones, missingCost,
       pending: q("SELECT COUNT(*) AS n FROM ventas_economia WHERE account=? AND at >= ? AND at < ? AND status IN ('paid','partially_refunded') AND complete=0").get(account, from, to).n }
   }
 
@@ -347,9 +382,9 @@ ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[
     if (view === 'ganancia') {
       const mode = params.get('modo') === 'bolsillo' ? 'bolsillo' : 'real'
       const parts = mode === 'bolsillo'
-        ? [['Comisión de Mercado Libre', e.fees.pct], ['Cargo fijo por unidad', e.fees.fixed], ['Otros cargos de Mercado Libre', e.fees.other], ['Envíos (Mercado Libre)', e.shipML], ['Retenciones', e.taxes], ['Te queda', e.pocket]]
+        ? [['Comisión de Mercado Libre', e.fees.pct], ['Cargo fijo por unidad', e.fees.fixed], ['Otros cargos de Mercado Libre', e.fees.other], ['Envíos (Mercado Libre)', e.shipML], ['Retenciones', e.taxes], ...e.cuenta.map(c => [c.name, c.value]), ['Te queda', e.pocket]]
         : [['Comisión de Mercado Libre', e.fees.pct], ['Cargo fijo por unidad', e.fees.fixed], ['Otros cargos de Mercado Libre', e.fees.other], ['Envíos (Mercado Libre y Fixy)', e.shipML + e.fixyTotal],
-          ['Retenciones', e.taxes], ['Mercadería', e.cogs], ...e.custom.filter(c => c.value).map(c => [c.name, c.value]), ['Ganancia real', e.real]]
+          ['Retenciones', e.taxes], ...e.cuenta.map(c => [c.name, c.value]), ['Mercadería', e.cogs], ...e.custom.filter(c => c.value).map(c => [c.name, c.value]), ['Ganancia real', e.real]]
       // Con pérdida, los gastos superan lo facturado: la torta se reparte sobre el total de gastos para cerrar el círculo.
       const total = Math.max(1, e.revenue, parts.reduce((t, [, v]) => t + Math.max(0, v), 0))
       const palette = ['#c2703d', '#d9a066', '#8f6a4a', '#6f8f8a', '#9b8fb0', '#b5838d', '#7a9e7e', '#c9b458', '#8aa1b1', '#a57c52', '#6d7f99', '#b39a7c']

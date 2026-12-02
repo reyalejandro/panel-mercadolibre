@@ -53,7 +53,7 @@ function fakeMercadoLibre() {
   Object.assign(items.MLA1, sellable, { price: 18000 })
   Object.assign(items.MLA4, sellable, { price: 22000 })
   const state = { items, orders: {}, shipments: {}, puts: [], refreshes: 0, refresh: 'r1', search: [], versions: {},
-    prices: { MLA1: 18000, MLA4: 22000 }, promotions: {}, automated: {}, pricePuts: [], billing: [] }
+    prices: { MLA1: 18000, MLA4: 22000 }, promotions: {}, automated: {}, pricePuts: [], billing: [], periods: [], accountDetails: [] }
   state.server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x')
     let body = ''
@@ -126,6 +126,8 @@ function fakeMercadoLibre() {
         sale_fee_details: { percentage_fee: fakePercent[t] * 100, fixed_fee: p < 15000 ? 1000 : 0 } }])
     }
     if (url.pathname === '/billing/integration/group/ML/order/details') return json({ results: state.billing })
+    if (url.pathname === '/billing/integration/monthly/periods') return json({ results: state.periods })
+    if (/^\/billing\/integration\/periods\/key\/[\d-]+\/group\/ML\/details$/.test(url.pathname)) return json({ results: state.accountDetails, total: state.accountDetails.length })
     const order = /^\/orders\/(\d+)$/.exec(url.pathname)?.[1]
     if (order) return state.orders[order] ? json(state.orders[order]) : json({}, 404)
     if (url.pathname === '/orders/search') return json({ results: state.search.map(id => state.orders[id]), paging: { total: state.search.length } })
@@ -905,6 +907,11 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     const charge = (sub, amount) => ({ charge_info: { detail_sub_type: sub, detail_amount: amount, transaction_detail: sub === 'CVFV' ? 'Cargo por vender' : 'Costo por unidad vendida' }, discount_info: { discount_amount: 0 } })
     ml.billing = [{ order_id: 501, details: [charge('CVFV', 12924.95), charge('CVFF', 13700)], payment_info: [{ tax_details: [{ original_amount: 79.16, refunded_amount: 0 }] }] },
       { order_id: 502, details: [charge('CVFV', 2612.15), charge('CVFF', 2740)] }]
+    // Cargos de la cuenta en la facturación: publicidad $10.000, su anulación $2.000 y un cargo de una venta (ya contado en su orden).
+    const detail = (id, sub, amount, sale) => ({ charge_info: { detail_id: id, detail_sub_type: sub, detail_amount: amount, creation_date_time: '2026-11-15T10:00:00',
+      transaction_detail: sub }, sales_info: sale ? [{ order_id: sale }] : [], shipping_info: {} })
+    ml.periods = [{ key: '2026-11-01' }]
+    ml.accountDetails = [detail(1, 'PADS', 10000), detail(2, 'BPAD', 2000), detail(3, 'CVFV', 12924.95, 501)]
     await inicio.sync()
 
     // Costos: $3.600 por unidad de la familia, embalaje $1.815 por venta y monotributo $30.400 por mes.
@@ -915,7 +922,8 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     let e = inicio.economics('7', november.from, november.to)
     assert.equal(e.revenue, 11498720)
     // Lo que deja Mercado Libre: comisiones, cargos fijos, retenciones, envío drop-off y el 10 % del envío Flex desde el umbral (estimado).
-    assert.equal(e.pocket, 11498720 - 1553710 - 1644000 - 7916 - (250000 - 49900))
+    assert.equal(e.pocket, 11498720 - 1553710 - 1644000 - 7916 - (250000 - 49900) - 800000)
+    assert.deepEqual(e.cuenta.map(c => [c.name, c.value]), [['Publicidad Product Ads', 800000]], 'la anulación resta y el cargo de una venta no se cuenta dos veces')
     assert.equal(e.fixyTotal, 825000, 'Lanús es GBA 1')
     assert.equal(e.cogs, 5 * 360000 + 2 * 360000)
     assert.equal(e.real, e.pocket - 825000 - 2520000 - 3 * 181500 - 3000000)
