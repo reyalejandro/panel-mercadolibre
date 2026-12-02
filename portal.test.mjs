@@ -135,7 +135,8 @@ function fakeMercadoLibre() {
     if (shipment) state.shipmentCalls = (state.shipmentCalls ?? 0) + 1
     if (shipment) return json({ id: Number(shipment), sender_id: 7, mode: 'me2', logistic_type: 'drop_off', status: state.shipments[shipment] ?? 'ready_to_ship',
       substatus: state.substatus?.[shipment] ?? 'ready_to_print', logistic: { type: state.logistic?.[shipment] ?? 'drop_off' },
-      destination: { shipping_address: { city: { name: state.city?.[shipment] ?? 'Lanús' }, state: { name: 'Buenos Aires' } } } })
+      destination: { shipping_address: { city: { name: state.city?.[shipment] ?? 'Lanús' }, state: { name: 'Buenos Aires' } } },
+      receiver_address: { receiver_name: state.receiver?.[shipment] ?? 'Sin Nombre' } })
     const costs = /^\/shipments\/(\d+)\/costs$/.exec(url.pathname)?.[1]
     if (costs) return state.costs?.[costs] ? json(state.costs[costs]) : json({}, 404)
     if (url.pathname === '/post-purchase/v1/claims/search') return json({ data: state.claims?.[url.searchParams.get('order_id')] ?? [] })
@@ -899,7 +900,13 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
       total_amount: total, shipping: { id: ship }, order_items: [{ item: { id: item, title: 'Producto ' + item }, quantity: qty, unit_price: total / qty }] })
     // Flex en Lanús ($79.156, desde el umbral), drop-off ($15.831,20) y Flex en una localidad que no está en la tabla ($20.000).
     Object.assign(ml.orders, { 501: order(501, 79156, 951, 'MLA1', 5), 502: order(502, 15831.2, 952, 'MLA2', 1), 503: order(503, 20000, 953, 'MLA77', 1) })
-    ml.search = [501, 502, 503]
+    // Compradores: el 9 compró dos veces (501 y, tres días después, 502); el 8, una vez; la 504 del 9 se canceló y no cuenta.
+    Object.assign(ml.orders[501], { buyer: { id: 9, nickname: 'COMPRA9' }, pack_id: null })
+    Object.assign(ml.orders[502], { buyer: { id: 9, nickname: 'COMPRA9' }, date_created: '2026-11-23T09:00:00-03:00' })
+    Object.assign(ml.orders[503], { buyer: { id: 8, nickname: 'COMPRA8' } })
+    ml.orders[504] = { ...order(504, 1000, 954, 'MLA1', 1), status: 'cancelled', buyer: { id: 9, nickname: 'COMPRA9' }, date_created: '2026-11-25T09:00:00-03:00' }
+    ml.receiver = { 952: 'Ana Pérez' }
+    ml.search = [501, 502, 503, 504]
     ml.logistic = { 951: 'self_service', 952: 'xd_drop_off', 953: 'self_service' }
     ml.city = { 951: 'Lanús', 953: 'Villa Desconocida' }
     ml.costs = { 951: { gross_amount: 4990, senders: [{ user_id: 7, cost: 0, compensation: 0 }] }, 952: { gross_amount: 7490, senders: [{ user_id: 7, cost: 2500, compensation: 0 }] },
@@ -934,6 +941,12 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
 
     const q = new URLSearchParams({ cuenta: '7', periodo: 'rango', desde: '2026-11-01', hasta: '2026-11-30' })
     const resumen = await (await panel('/panel/inicio?' + q)).text()
+    // Volvieron a comprar: con todas las ventas guardadas (no sólo las del período), por comprador y por compra.
+    const vuelven = inicio.returning('7')
+    assert.deepEqual([vuelven.buyers, vuelven.groups.map(([n, list]) => [n, list.map(b => [b.name, b.buys.length, b.gaps])])], [2, [[2, [['Ana Pérez', 2, [3]]]]]])
+    assert.match(resumen, /Volvieron a comprarte/)
+    assert.match(resumen, /1 de 2 compradores/)
+    assert.match(resumen, /Ana Pérez[\s\S]*3 días/)
     assert.match(resumen, /aria-current="page">Inicio/)
     assert.match(resumen, /Ganancia real/)
     assert.match(resumen, /1 venta\(s\) sin costo de mercadería/)

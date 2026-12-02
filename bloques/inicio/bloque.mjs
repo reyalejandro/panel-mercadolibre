@@ -15,6 +15,9 @@ export default function inicio(ctx) {
     CREATE TABLE IF NOT EXISTS costos(id INTEGER PRIMARY KEY, name TEXT NOT NULL, amount INTEGER NOT NULL DEFAULT 0, per TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE IF NOT EXISTS costo_familia(group_id INTEGER PRIMARY KEY, unit_cost INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS zonas_fixy(place TEXT PRIMARY KEY, zone TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS compras(account TEXT NOT NULL, order_id TEXT NOT NULL, pack TEXT NOT NULL, buyer TEXT NOT NULL, nickname TEXT NOT NULL,
+      at INTEGER NOT NULL, status TEXT NOT NULL, total INTEGER NOT NULL, shipment TEXT NOT NULL, PRIMARY KEY(account, order_id));
+    CREATE TABLE IF NOT EXISTS compradores(account TEXT NOT NULL, buyer TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(account, buyer));
     CREATE TABLE IF NOT EXISTS cargos_cuenta(account TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, name TEXT NOT NULL, amount INTEGER NOT NULL, PRIMARY KEY(account, id));
   `)
   const q = sql => db.prepare(sql)
@@ -67,7 +70,21 @@ export default function inicio(ctx) {
   // ponytail: dos consultas por venta nueva (costos y destino del envío) y la facturación de a 50; con miles de ventas por día, paginar por fecha.
   const background = queue()
   let progress = { done: 0, total: 0, running: false, at: 0 }
+  // Historial de compras por comprador (todas las ventas, no sólo las 60 días de la economía): un carrito (pack) es una compra.
+  const saveBuy = (account, o) => q(`INSERT INTO compras VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(account, order_id) DO UPDATE SET status=excluded.status, total=excluded.total`)
+    .run(account, String(o.id), String(o.pack_id ?? o.id), String(o.buyer?.id ?? ''), String(o.buyer?.nickname ?? ''), Date.parse(o.date_created), String(o.status),
+      cents(o.total_amount), String(o.shipping?.id ?? ''))
   async function syncAccount(account) {
+    // La primera vez, todas las ventas que da Mercado Libre (los últimos 12 meses); desde ahí quedan guardadas.
+    // ponytail: offset hasta 10.000 ventas; con más, partir la búsqueda por fechas.
+    if (!setting('compras_historia_' + account, '')) {
+      for (let offset = 0; offset < 10000; offset += 50) {
+        const page = await ml(account, `/orders/search?${new URLSearchParams({ seller: account, sort: 'date_asc', limit: '50', offset: String(offset) })}`)
+        for (const o of page?.results ?? []) saveBuy(account, o)
+        if (offset + 50 >= (page?.paging?.total ?? 0)) break
+      }
+      save('compras_historia_' + account, String(now()))
+    }
     const from = new Date(now() - 60 * 86400000).toISOString()
     for (let offset = 0; offset < 5000; offset += 50) {
       const page = await ml(account, `/orders/search?${new URLSearchParams({ seller: account, sort: 'date_desc', limit: '50', offset: String(offset), 'order.date_created.from': from })}`)
@@ -76,6 +93,7 @@ export default function inicio(ctx) {
         q(`INSERT INTO ventas_economia(account, order_id, at, status, total, units, items, shipment) VALUES(?,?,?,?,?,?,?,?)
           ON CONFLICT(account, order_id) DO UPDATE SET status=excluded.status, total=excluded.total, items=excluded.items, shipment=excluded.shipment`)
           .run(account, String(o.id), Date.parse(o.date_created), String(o.status), cents(o.total_amount), items.reduce((t, l) => t + l.qty, 0), JSON.stringify(items), String(o.shipping?.id ?? ''))
+        saveBuy(account, o)
       }
       if (offset + 50 >= (page?.paging?.total ?? 0)) break
     }
@@ -113,6 +131,15 @@ export default function inicio(ctx) {
           shipping.comp ?? 0, pctFee, fixed, other, taxes, b ? 1 : 0, now(), account, r.order_id)
         progress.done++
       }
+    }
+    // Nombre de quien volvió a comprar: el destinatario de su último envío (la venta sólo trae el apodo). Una consulta por comprador.
+    const unnamed = q(`SELECT c.buyer, MAX(c.shipment) AS shipment FROM compras c LEFT JOIN compradores n ON n.account=c.account AND n.buyer=c.buyer
+      WHERE c.account=? AND c.buyer<>'' AND c.shipment<>'' AND n.buyer IS NULL AND c.status IN ('paid','partially_refunded')
+      GROUP BY c.buyer HAVING COUNT(DISTINCT c.pack) > 1`).all(account)
+    for (const b of unnamed) {
+      const ship = await ml(account, `/shipments/${b.shipment}`).catch(() => null)
+      const name = String(ship?.receiver_address?.receiver_name ?? ship?.destination?.receiver_name ?? '').trim()
+      if (ship) q('INSERT OR IGNORE INTO compradores VALUES(?,?,?)').run(account, b.buyer, name.slice(0, 80))
     }
     // Cargos de la cuenta que no son de una venta (publicidad, Mi página, reputación, percepciones), de la facturación de los dos
     // últimos períodos, una vez por día. Los de cada venta ya llegan con su orden y su envío.
@@ -225,6 +252,36 @@ export default function inicio(ctx) {
     if (preset === 'mes') return { key: 'mes', from: monthStart(now()), to: now() + 1, label: 'este mes' }
     if (preset === 'anterior') { const end = monthStart(now()); return { key: 'anterior', from: monthStart(end - 1), to: end, label: 'el mes pasado' } }
     return { key: '30', from: today - 29 * D, to: now() + 1, label: 'los últimos 30 días' }
+  }
+
+  // ---- Quienes volvieron a comprar: compras por comprador (un carrito es una compra), agrupadas por cantidad de compras.
+  const daysBetween = (a, b) => Math.round((dayStart(b) - dayStart(a)) / D)
+  function returning(account) {
+    const rows = q(`SELECT c.buyer, COALESCE(NULLIF(n.name, ''), MAX(c.nickname)) AS name, c.pack, MIN(c.at) AS at FROM compras c
+      LEFT JOIN compradores n ON n.account=c.account AND n.buyer=c.buyer
+      WHERE c.account=? AND c.buyer<>'' AND c.status IN ('paid','partially_refunded') GROUP BY c.buyer, c.pack ORDER BY at`).all(account)
+    const byBuyer = new Map()
+    for (const r of rows) { const b = byBuyer.get(r.buyer) ?? { name: r.name, buys: [] }; b.buys.push(r.at); byBuyer.set(r.buyer, b) }
+    const back = [...byBuyer.values()].filter(b => b.buys.length > 1)
+      .map(b => ({ ...b, gaps: b.buys.slice(1).map((at, i) => daysBetween(b.buys[i], at)), span: daysBetween(b.buys[0], b.buys.at(-1)) }))
+    const groups = new Map()
+    for (const b of back.sort((x, y) => y.buys.at(-1) - x.buys.at(-1))) groups.set(b.buys.length, [...(groups.get(b.buys.length) ?? []), b])
+    const gaps = back.flatMap(b => b.gaps)
+    return { buyers: byBuyer.size, back: back.length, since: rows[0]?.at ?? null, average: gaps.length ? Math.round(gaps.reduce((t, g) => t + g, 0) / gaps.length) : null,
+      groups: [...groups].sort((a, b) => b[0] - a[0]) }
+  }
+
+  const fullDate = new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', day: '2-digit', month: '2-digit', year: '2-digit' })
+  const gapText = d => d === 0 ? 'mismo día' : d === 1 ? '1 día' : `${d} días`
+  function returningSection(account) {
+    const r = returning(account)
+    if (!r.buyers) return ''
+    return `<section class="ini-panel"><h2>Volvieron a comprarte</h2>
+<p class="ini-nota">${r.back} de ${r.buyers} compradores te compraron más de una vez desde el ${fullDate.format(r.since)} (${pct(r.back, r.buyers)})${r.average === null ? '' : `; entre una compra y la siguiente pasan ${gapText(r.average)} en promedio`}. Un carrito con varios productos cuenta como una compra.</p>
+${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'}><summary><b>${n} compras</b> · ${list.length} comprador${list.length === 1 ? '' : 'es'}</summary>
+<ul class="ini-recorridos">${list.map(b => `<li><div class="ini-quien"><b>${esc(b.name)}</b><small>${n} compras en ${gapText(b.span)}</small></div>
+<ol class="ini-linea">${b.buys.map((at, k) => `<li>${k ? `<span class="ini-tramo">${gapText(b.gaps[k - 1])}<span class="visually-hidden"> después,</span></span>` : ''}<span class="ini-hito"><i aria-hidden="true">${k + 1}</i><small><span class="visually-hidden">Compra ${k + 1}: </span>${fullDate.format(at)}</small></span></li>`).join('')}</ol></li>`).join('')}</ul></details>`).join('')}
+</section>`
   }
 
   // ---- Formularios
@@ -340,7 +397,8 @@ export default function inicio(ctx) {
   <section class="ini-panel"><h2>Para saber</h2>${warnings.length ? `<ul class="ini-lista">${warnings.map(w => `<li>${w}</li>`).join('')}</ul>` : '<p class="ini-bien">Todo en orden.</p>'}</section>
 </div>
 ${coverage.length ? `<section class="ini-panel"><h2>Stock por familia</h2><div class="ini-familias">${coverage.map(g => `<a href="/panel/stock?cuenta=${esc(shown.id)}#fam-${g.id}">
-  <span>${esc(g.name)}</span><b>${g.stock}</b><small>${g.days === null ? 'sin ventas en 14 días' : g.days >= 60 ? 'más de 2 meses' : `~${Math.max(1, Math.round(g.days))} día(s)`}</small></a>`).join('')}</div></section>` : ''}`
+  <span>${esc(g.name)}</span><b>${g.stock}</b><small>${g.days === null ? 'sin ventas en 14 días' : g.days >= 60 ? 'más de 2 meses' : `~${Math.max(1, Math.round(g.days))} día(s)`}</small></a>`).join('')}</div></section>` : ''}
+${returningSection(shown.id)}`
     }
 
     if (view === 'envios') {
@@ -447,7 +505,7 @@ ${unknown.length ? `<h3>Localidades sin zona</h3><p class="ini-nota">Elegí la z
     start() { sync().then(every) },
     stop() { stopped = true; clearTimeout(timer) },
     // Para las pruebas.
-    sync, economics, period,
+    sync, economics, period, returning,
   }
 }
 
@@ -472,6 +530,17 @@ details.ini-panel summary h2{margin:0}
 .ini-barras i{flex:1;height:max(2px,calc(var(--h)*100%));background:color-mix(in srgb,var(--acento) 70%,var(--linea));border-radius:3px 3px 0 0;transition:filter .15s}
 .ini-barras i:hover{filter:brightness(1.15)}.ini-ejes{display:flex;justify-content:space-between;color:var(--suave)}
 .ini-lista{margin:0;padding-left:18px}.ini-lista li{margin:4px 0}.ini-bien{color:var(--bien)}
+.ini-vuelven{border-top:1px solid var(--linea);padding:8px 0}.ini-vuelven summary{cursor:pointer;padding:6px 0;font-size:15px}
+.ini-recorridos{list-style:none;margin:4px 0 0;padding:0;display:grid;gap:6px}
+.ini-recorridos>li{display:grid;grid-template-columns:minmax(140px,220px) minmax(0,1fr);gap:12px;align-items:center;padding:8px 0;border-top:1px dashed var(--linea)}
+.ini-quien{display:flex;flex-direction:column;min-width:0}.ini-quien b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ini-quien small{color:var(--suave);font-size:13px}
+.ini-linea{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;row-gap:10px}.ini-linea li{display:flex;align-items:flex-start}
+.ini-hito{display:flex;flex-direction:column;align-items:center;gap:4px;min-width:62px}
+.ini-hito i{width:30px;height:30px;border:2px solid var(--tinta);border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:13px;font-weight:600;background:var(--papel)}
+.ini-hito small{font-size:12px;color:var(--suave);white-space:nowrap;font-variant-numeric:tabular-nums}
+.ini-tramo{width:76px;margin:-3px -8px 0;display:flex;flex-direction:column;align-items:center;font-size:12px;color:var(--suave);white-space:nowrap}
+.ini-tramo::after{content:'';display:block;width:100%;height:2px;background:var(--tinta);opacity:.55;margin-top:2px}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .ini-familias{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}
 .ini-familias a{display:flex;flex-direction:column;padding:10px 12px;border:1px solid var(--linea);border-radius:10px;color:var(--tinta);text-decoration:none;transition:border-color .15s}
 .ini-familias a:hover{border-color:var(--acento)}.ini-familias span{font-size:13px;color:var(--suave);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -486,5 +555,5 @@ details.ini-panel summary h2{margin:0}
 .ini-leyenda td:nth-child(2),.ini-leyenda td:nth-child(3){font-variant-numeric:tabular-nums;white-space:nowrap}.ini-total td{font-weight:700;border-top:2px solid var(--linea)}
 .ini-tarifas{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:8px 0}
 .ini-panel h3{font-size:14px;margin:14px 0 4px}
-@media (max-width:720px){.ini-torta-zona{grid-template-columns:1fr}.ini-torta{max-width:260px;margin:0 auto}.ini-cifras b{font-size:24px}.ini-vistas{width:100%}.ini-vistas a{flex:1;text-align:center;padding:9px 6px}
+@media (max-width:720px){.ini-recorridos>li{grid-template-columns:1fr;gap:6px}.ini-torta-zona{grid-template-columns:1fr}.ini-torta{max-width:260px;margin:0 auto}.ini-cifras b{font-size:24px}.ini-vistas{width:100%}.ini-vistas a{flex:1;text-align:center;padding:9px 6px}
   .ini-leyenda td:first-child{display:flex}}`
