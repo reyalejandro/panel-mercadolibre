@@ -256,28 +256,85 @@ export default function inicio(ctx) {
 
   // ---- Quienes volvieron a comprar: compras por comprador (un carrito es una compra), agrupadas por cantidad de compras.
   const daysBetween = (a, b) => Math.round((dayStart(b) - dayStart(a)) / D)
-  function returning(account) {
-    const rows = q(`SELECT c.buyer, COALESCE(NULLIF(n.name, ''), MAX(c.nickname)) AS name, c.pack, MIN(c.at) AS at FROM compras c
+  // Sólo cuentan las compras dentro de [from, to): «volvieron» es comprar más de una vez en ese lapso.
+  function returning(account, from = 0, to = Number.MAX_SAFE_INTEGER) {
+    const rows = q(`SELECT c.buyer, COALESCE(NULLIF(n.name, ''), MAX(c.nickname)) AS name, MAX(c.nickname) AS nickname, c.pack, MIN(c.at) AS at, SUM(c.total) AS total FROM compras c
       LEFT JOIN compradores n ON n.account=c.account AND n.buyer=c.buyer
-      WHERE c.account=? AND c.buyer<>'' AND c.status IN ('paid','partially_refunded') GROUP BY c.buyer, c.pack ORDER BY at`).all(account)
+      WHERE c.account=? AND c.buyer<>'' AND c.status IN ('paid','partially_refunded') AND c.at >= ? AND c.at < ? GROUP BY c.buyer, c.pack ORDER BY at`).all(account, from, to)
     const byBuyer = new Map()
-    for (const r of rows) { const b = byBuyer.get(r.buyer) ?? { name: r.name, buys: [] }; b.buys.push(r.at); byBuyer.set(r.buyer, b) }
-    const back = [...byBuyer.values()].filter(b => b.buys.length > 1)
-      .map(b => ({ ...b, gaps: b.buys.slice(1).map((at, i) => daysBetween(b.buys[i], at)), span: daysBetween(b.buys[0], b.buys.at(-1)) }))
+    for (const r of rows) {
+      const b = byBuyer.get(r.buyer) ?? { id: r.buyer, name: r.name, nickname: r.nickname, buys: [], packs: [], total: 0 }
+      b.buys.push(r.at); b.packs.push(r.pack); b.total += r.total; byBuyer.set(r.buyer, b)
+    }
+    const all = [...byBuyer.values()].map(b => ({ ...b, gaps: b.buys.slice(1).map((at, i) => daysBetween(b.buys[i], at)), span: daysBetween(b.buys[0], b.buys.at(-1)) }))
+    const back = all.filter(b => b.buys.length > 1)
     const groups = new Map()
     for (const b of back.sort((x, y) => y.buys.at(-1) - x.buys.at(-1))) groups.set(b.buys.length, [...(groups.get(b.buys.length) ?? []), b])
     const gaps = back.flatMap(b => b.gaps)
-    return { buyers: byBuyer.size, back: back.length, since: rows[0]?.at ?? null, average: gaps.length ? Math.round(gaps.reduce((t, g) => t + g, 0) / gaps.length) : null,
+    return { all, buyers: byBuyer.size, back: back.length, since: rows[0]?.at ?? null, average: gaps.length ? Math.round(gaps.reduce((t, g) => t + g, 0) / gaps.length) : null,
       groups: [...groups].sort((a, b) => b[0] - a[0]) }
   }
 
   const fullDate = new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', day: '2-digit', month: '2-digit', year: '2-digit' })
+  const monthYear = new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', month: 'long', year: 'numeric' })
   const gapText = d => d === 0 ? 'mismo día' : d === 1 ? '1 día' : `${d} días`
-  function returningSection(account) {
-    const r = returning(account)
-    if (!r.buyers) return ''
-    return `<section class="ini-panel"><h2>Volvieron a comprarte</h2>
-<p class="ini-nota">${r.back} de ${r.buyers} compradores te compraron más de una vez desde el ${fullDate.format(r.since)} (${pct(r.back, r.buyers)})${r.average === null ? '' : `; entre una compra y la siguiente pasan ${gapText(r.average)} en promedio`}. Un carrito con varios productos cuenta como una compra.</p>
+  // Filtro propio de la sección: todo, un año, un mes, una semana (ISO, de lunes a domingo) o un rango de fechas.
+  function returningWindow(params) {
+    const at = s => Date.parse(s + 'T00:00:00-03:00')
+    const kind = params.get('vuelven') ?? 'todo'
+    const v = String(params.get('v_' + kind) ?? '')
+    const ok = (from, to, label) => Number.isFinite(from) && Number.isFinite(to) && from < to ? { kind, from, to, label } : null
+    let w = null
+    if (kind === 'anio' && /^\d{4}$/.test(v)) w = ok(at(v + '-01-01'), at(`${+v + 1}-01-01`), `en ${v}`)
+    if (kind === 'mes' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v)) {
+      const [y, m] = v.split('-').map(Number)
+      w = ok(at(v + '-01'), at(m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`), `en ${monthYear.format(at(v + '-15'))}`)
+    }
+    if (kind === 'semana' && /^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$/.test(v)) {
+      const jan4 = Date.UTC(+v.slice(0, 4), 0, 4)
+      const from = at(new Date(jan4 - ((new Date(jan4).getUTCDay() + 6) % 7) * D + (+v.slice(6) - 1) * 7 * D).toISOString().slice(0, 10))
+      w = ok(from, from + 7 * D, `en la semana del ${fullDate.format(from)}`)
+    }
+    if (kind === 'rango') {
+      const [a, b] = [params.get('v_desde'), params.get('v_hasta')].map(s => /^\d{4}-\d{2}-\d{2}$/.test(s ?? '') ? at(s) : NaN)
+      w = ok(a, b + D, `del ${fullDate.format(a)} al ${fullDate.format(b)}`)
+    }
+    return w ?? { kind: 'todo', from: 0, to: Number.MAX_SAFE_INTEGER, label: null }
+  }
+  const ymdAR = ms => new Date(ms - 3 * 3600000).toISOString().slice(0, 10)
+  // CSV para Excel en castellano: punto y coma, BOM y fechas dd/mm/aaaa.
+  function buyersCsv(account, w) {
+    const d = ms => ymdAR(ms).split('-').reverse().join('/')
+    const cell = x => { const s = String(x ?? ''); return /[";\n\r]/.test(s) || /^[=+\-@]/.test(s) ? `"${s.replace(/^([=+\-@])/, "'$1").replaceAll('"', '""')}"` : s }
+    const head = ['ID de comprador', 'Apodo', 'Nombre', 'Compras', 'Primera compra', 'Última compra', 'Días entre la primera y la última', 'Promedio de días entre compras', 'Días entre cada compra', 'Fechas de compra', 'Total comprado', 'Pedidos']
+    const rows = returning(account, w.from, w.to).all.sort((a, b) => b.buys.length - a.buys.length || b.buys.at(-1) - a.buys.at(-1)).map(b => [
+      b.id, b.nickname, b.name, b.buys.length, d(b.buys[0]), d(b.buys.at(-1)), b.span,
+      b.gaps.length ? Math.round(b.gaps.reduce((t, g) => t + g, 0) / b.gaps.length) : '', b.gaps.join(' | '), b.buys.map(d).join(' | '),
+      (b.total / 100).toFixed(2).replace('.', ','), b.packs.join(' | ')])
+    return '﻿' + [head, ...rows].map(r => r.map(cell).join(';')).join('\r\n') + '\r\n'
+  }
+  function returningSection(account, params) {
+    const w = returningWindow(params)
+    const r = returning(account, w.from, w.to)
+    const first = q("SELECT MIN(at) AS at FROM compras WHERE account=? AND status IN ('paid','partially_refunded')").get(account).at
+    if (!first) return ''
+    const years = Array.from({ length: +ymdAR(now()).slice(0, 4) - +ymdAR(first).slice(0, 4) + 1 }, (_, i) => String(+ymdAR(now()).slice(0, 4) - i))
+    const val = k => esc(params.get(k) ?? '')
+    const show = k => w.kind === k ? '' : 'hidden'
+    const keep = ['cuenta', 'periodo', 'desde', 'hasta'].filter(k => params.get(k)).map(k => `<input type="hidden" name="${k}" value="${esc(params.get(k))}">`).join('')
+    const csv = new URLSearchParams({ cuenta: account, vuelven: w.kind })
+    for (const k of ['v_anio', 'v_mes', 'v_semana', 'v_desde', 'v_hasta']) if (params.get(k)) csv.set(k, params.get(k))
+    return `<section class="ini-panel" id="vuelven"><h2>Volvieron a comprarte</h2>
+<form method="get" action="/panel/inicio#vuelven" class="ini-periodo ini-filtro">${keep}
+  <select name="vuelven" aria-label="Período de las compras" onchange="for(const i of this.form.querySelectorAll('[data-k]'))i.hidden=!i.dataset.k.split(' ').includes(this.value)">${[['todo', 'Todas las compras'], ['anio', 'Un año'], ['mes', 'Un mes'], ['semana', 'Una semana'], ['rango', 'Elegir fechas…']].map(([k, t]) => `<option value="${k}" ${w.kind === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
+  <select name="v_anio" aria-label="Año" data-k="anio" ${show('anio')}>${years.map(y => `<option ${params.get('v_anio') === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
+  <input type="month" name="v_mes" aria-label="Mes" data-k="mes" value="${val('v_mes') || ymdAR(now()).slice(0, 7)}" ${show('mes')}>
+  <input type="week" name="v_semana" aria-label="Semana" data-k="semana" value="${val('v_semana')}" placeholder="2026-W48" ${show('semana')}>
+  <input type="date" name="v_desde" aria-label="Desde" data-k="rango" value="${val('v_desde')}" ${show('rango')}><input type="date" name="v_hasta" aria-label="Hasta" data-k="rango" value="${val('v_hasta')}" ${show('rango')}>
+  <button class="secundario">Ver</button>
+  <a class="ini-exportar" href="/panel/inicio/compradores.csv?${esc(String(csv))}" download>Exportar compradores (CSV)</a>
+</form>
+${!r.buyers ? `<p class="ini-nota">No hay compras ${esc(w.label ?? '')}.</p>` : `<p class="ini-nota">${r.back} de ${r.buyers} compradores te compraron más de una vez ${w.label ? esc(w.label) : `desde el ${fullDate.format(r.since)}`} (${pct(r.back, r.buyers)})${r.average === null ? '' : `; entre una compra y la siguiente pasan ${gapText(r.average)} en promedio`}. Un carrito con varios productos cuenta como una compra.${w.label ? '' : ` Mercado Libre entrega sólo el último año de ventas: lo anterior al ${fullDate.format(first)} no está.`}</p>`}
 ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'}><summary><b>${n} compras</b> · ${list.length} comprador${list.length === 1 ? '' : 'es'}</summary>
 <ul class="ini-recorridos">${list.map(b => `<li><div class="ini-quien"><b>${esc(b.name)}</b><small>${n} compras en ${gapText(b.span)}</small></div>
 <ol class="ini-linea">${b.buys.map((at, k) => `<li>${k ? `<span class="ini-tramo">${gapText(b.gaps[k - 1])}<span class="visually-hidden"> después,</span></span>` : ''}<span class="ini-hito"><i aria-hidden="true">${k + 1}</i><small><span class="visually-hidden">Compra ${k + 1}: </span>${fullDate.format(at)}</small></span></li>`).join('')}</ol></li>`).join('')}</ul></details>`).join('')}
@@ -285,7 +342,11 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
   }
 
   // ---- Formularios
-  async function route({ method, path, form: f }) {
+  async function route({ method, path, form: f, params, account }) {
+    if (method === 'GET' && path === '/panel/inicio/compradores.csv') {
+      const id = account()
+      return { body: buyersCsv(id, returningWindow(params)), type: 'text/csv; charset=utf-8', headers: { 'Content-Disposition': `attachment; filename="compradores-${id}-${ymdAR(now())}.csv"` } }
+    }
     if (method !== 'POST') return null
     switch (path) {
       case '/panel/inicio/actualizar': sync(); return { ok: 'Actualizando los datos de Mercado Libre en segundo plano' }
@@ -398,7 +459,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
 </div>
 ${coverage.length ? `<section class="ini-panel"><h2>Stock por familia</h2><div class="ini-familias">${coverage.map(g => `<a href="/panel/stock?cuenta=${esc(shown.id)}#fam-${g.id}">
   <span>${esc(g.name)}</span><b>${g.stock}</b><small>${g.days === null ? 'sin ventas en 14 días' : g.days >= 60 ? 'más de 2 meses' : `~${Math.max(1, Math.round(g.days))} día(s)`}</small></a>`).join('')}</div></section>` : ''}
-${returningSection(shown.id)}`
+${returningSection(shown.id, params)}`
     }
 
     if (view === 'envios') {
@@ -530,7 +591,7 @@ details.ini-panel summary h2{margin:0}
 .ini-barras i{flex:1;height:max(2px,calc(var(--h)*100%));background:color-mix(in srgb,var(--acento) 70%,var(--linea));border-radius:3px 3px 0 0;transition:filter .15s}
 .ini-barras i:hover{filter:brightness(1.15)}.ini-ejes{display:flex;justify-content:space-between;color:var(--suave)}
 .ini-lista{margin:0;padding-left:18px}.ini-lista li{margin:4px 0}.ini-bien{color:var(--bien)}
-.ini-vuelven{border-top:1px solid var(--linea);padding:8px 0}.ini-vuelven summary{cursor:pointer;padding:6px 0;font-size:15px}
+.ini-filtro{margin:0 0 8px;flex-wrap:wrap}.ini-exportar{margin-left:auto;font-size:14px;white-space:nowrap}.ini-vuelven{border-top:1px solid var(--linea);padding:8px 0}.ini-vuelven summary{cursor:pointer;padding:6px 0;font-size:15px}
 .ini-recorridos{list-style:none;margin:4px 0 0;padding:0;display:grid;gap:6px}
 .ini-recorridos>li{display:grid;grid-template-columns:minmax(140px,220px) minmax(0,1fr);gap:12px;align-items:center;padding:8px 0;border-top:1px dashed var(--linea)}
 .ini-quien{display:flex;flex-direction:column;min-width:0}.ini-quien b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ini-quien small{color:var(--suave);font-size:13px}
