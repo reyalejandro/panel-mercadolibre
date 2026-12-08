@@ -47,6 +47,7 @@ function fakeMercadoLibre() {
     MLA3: { id: 'MLA3', seller_id: 7, user_product_id: 'U3', available_quantity: 99, title: 'Pack x4' },
     MLA9: { id: 'MLA9', seller_id: 8, available_quantity: 1, title: 'De otra cuenta' },
     MLA5: { id: 'MLA5', seller_id: 7, user_product_id: 'U5', available_quantity: 99, title: 'Importado x2' },
+    MLA6: { id: 'MLA6', seller_id: 7, user_product_id: 'U1', available_quantity: 99, title: 'Pañal otra publicación' },
   }
   const sellable = { status: 'active', currency_id: 'ARS', buying_mode: 'buy_it_now', category_id: 'MLA1234', condition: 'new', channels: ['marketplace'],
     shipping: { mode: 'me2', logistic_type: 'drop_off', free_shipping: true }, tags: ['good_quality_thumbnail'] }
@@ -130,9 +131,11 @@ function fakeMercadoLibre() {
     if (/^\/billing\/integration\/periods\/key\/[\d-]+\/group\/ML\/details$/.test(url.pathname)) return json({ results: state.accountDetails, total: state.accountDetails.length })
     const order = /^\/orders\/(\d+)$/.exec(url.pathname)?.[1]
     if (order) return state.orders[order] ? json(state.orders[order]) : json({}, 404)
-    if (url.pathname === '/orders/search') return json({ results: state.search.map(id => state.orders[id]), paging: { total: state.search.length } })
+    // onSearch: una venta que entra justo después de que la ronda leyó las órdenes.
+    if (url.pathname === '/orders/search') { const r = { results: state.search.map(id => state.orders[id]), paging: { total: state.search.length } }; state.onSearch?.(); return json(r) }
     const shipment = /^\/shipments\/(\d+)$/.exec(url.pathname)?.[1]
     if (shipment) state.shipmentCalls = (state.shipmentCalls ?? 0) + 1
+    if (shipment && state.shipments[shipment] === 404) return json({ message: 'not_found' }, 404)
     if (shipment) return json({ id: Number(shipment), sender_id: 7, mode: 'me2', logistic_type: 'drop_off', status: state.shipments[shipment] ?? 'ready_to_ship',
       substatus: state.substatus?.[shipment] ?? 'ready_to_print', logistic: { type: state.logistic?.[shipment] ?? 'drop_off' },
       destination: { shipping_address: { city: { name: state.city?.[shipment] ?? 'Lanús' }, state: { name: 'Buenos Aires' } } },
@@ -231,10 +234,17 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
       body: new URLSearchParams({ cuenta: '7', disp_1: '5' }) })).status, 403)
     await service.idle()
     assert.deepEqual(ml.puts, [], 'sin stock cargado no se escribe nada')
+    assert.match(await (await panel('/panel/stock?cuenta=7')).text(), /Max 10 kg<\/b>: sin stock cargado/)
+    // Cargar 0 en una familia sin cargar (su stock guardado ya es 0) la deja cargada y escribe 0.
+    assert.match(decodeURIComponent((await panel('/panel/stock/resumen', { cuenta: '7', disp_1: '0' })).headers.get('location')), /ok=Guardado: 1/)
+    await service.idle()
+    assert.deepEqual(quantities(), { MLA1: 0, MLA4: 0, MLA2: 0, MLA3: 0 })
+    assert.doesNotMatch(await (await panel('/panel/stock?cuenta=7')).text(), /sin stock cargado/)
+    ml.puts.length = 0
     assert.match(decodeURIComponent((await panel('/panel/stock/resumen', { cuenta: '7', disp_1: '13' })).headers.get('location')), /ok=Guardado: 1/)
     assert.match(decodeURIComponent((await panel('/panel/stock/resumen', { cuenta: '7', disp_1: '13' })).headers.get('location')), /No había cambios/)
-    // Guardar sin cambios no deja una copia automática.
-    assert.doesNotMatch(await (await panel('/panel/stock')).text(), /antes de cambiar cantidades<\/td>[\s\S]*antes de cambiar cantidades<\/td>/)
+    // Dos copias: la carga en 0 y la de 13; guardar sin cambios no agrega otra.
+    assert.equal((await (await panel('/panel/stock')).text()).match(/antes de cambiar cantidades<\/td>/g)?.length, 2)
     await service.idle()
     assert.deepEqual(quantities(), { MLA1: 13, MLA4: 13, MLA2: 6, MLA3: 3 })
     assert.deepEqual(ml.puts.filter(([id]) => id === 'U1'), [['U1', 13]], 'el mismo producto se escribe una sola vez')
@@ -300,6 +310,13 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     ml.orders[106].status = 'cancelled'
     await hook(sale(106)); await service.idle()
     assert.equal(ml.items.MLA1.available_quantity, 9)
+    // Venta mayor que el stock: descuenta hasta 0 y, al cancelarse, devuelve sólo lo descontado (no 12).
+    ml.orders[108] = { ...ml.orders[104], id: 108, status: 'paid', shipping: { id: 908 }, order_items: [{ item: { id: 'MLA3' }, quantity: 3 }] }
+    await hook(sale(108)); await service.idle()
+    assert.equal(ml.items.MLA1.available_quantity, 0)
+    ml.orders[108].status = 'cancelled'
+    await hook(sale(108)); await service.idle()
+    assert.equal(ml.items.MLA1.available_quantity, 9)
     await add(['familia', '1'], ['grupo', '1'], ...pick('MLA4', 1))
     await service.idle()
 
@@ -312,6 +329,36 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     await service.blocks.get('stock').round()
     assert.equal(ml.refreshes, 1)
     assert.deepEqual(quantities(), { MLA1: 6, MLA4: 6, MLA2: 3, MLA3: 1 })
+
+    // Venta que entra mientras corre la ronda: ML ya bajó el aviso y el panel todavía no la contó; la ronda no lo repone.
+    ml.search = []
+    ml.onSearch = () => { ml.onSearch = null; ml.items.MLA1.available_quantity = ml.items.MLA4.available_quantity = 5 }
+    await service.blocks.get('stock').round()
+    assert.equal(ml.items.MLA1.available_quantity, 5, 'la ronda no vuelve a subir un aviso que ML bajó por una venta')
+    ml.items.MLA1.available_quantity = ml.items.MLA4.available_quantity = 6
+
+    // Una orden que falla (envío ilegible) no frena la ronda: las familias se corrigen igual y la marca no avanza.
+    const marca = () => new DatabaseSync(config.database, { readOnly: true }).prepare('SELECT checked_until FROM accounts WHERE id=?').get('7').checked_until
+    ml.orders[150] = { ...ml.orders[105], id: 150, status: 'paid', shipping: { id: 950 }, order_items: [{ item: { id: 'MLA2' }, quantity: 1 }] }
+    await hook(sale(150)); await service.idle()
+    assert.equal(ml.items.MLA1.available_quantity, 4)
+    ml.orders[150].status = 'cancelled'; ml.shipments[950] = 404
+    ml.search = [150]
+    ml.items.MLA3.available_quantity = 40
+    const antes = marca()
+    await service.blocks.get('stock').round()
+    assert.equal(ml.items.MLA3.available_quantity, 1, 'las familias se corrigen aunque falle una orden')
+    assert.equal(marca(), antes, 'con una orden fallida la marca no avanza')
+    assert.ok(logs.some(l => /error · venta 150/.test(l)))
+    // Si sigue fallando más de 6 h, la marca avanza igual: la ventana de la ronda no crece sin fin.
+    clock += 7 * 3600000
+    await service.blocks.get('stock').round()
+    assert.equal(marca(), clock - 6 * 3600000)
+    // Cuando el envío vuelve a leerse, la cancelación se procesa en la ronda siguiente.
+    delete ml.shipments[950]
+    await service.blocks.get('stock').round()
+    assert.equal(ml.items.MLA1.available_quantity, 6)
+    ml.search = []
 
     // Un 429 de Mercado Libre se reintenta en vez de cortar la ronda.
     ml.busy = 2
@@ -409,6 +456,84 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     assert.match(decodeURIComponent((await panel('/panel/stock/grupo/renombrar', { grupo: '1', nombre: 'Importado' })).headers.get('location')), /error=Ya existe/)
     assert.match(decodeURIComponent((await panel('/panel/stock/grupo/renombrar', { grupo: '1', nombre: 'Max diez kilos' })).headers.get('location')), /ok=Familia renombrada/)
     await panel('/panel/stock/grupo/renombrar', { grupo: '1', nombre: 'Max 10 kg' })
+    // Borrar una familia: su id se reusa, pero una cancelación vieja nunca suma a la familia nueva. Y el mismo producto
+    // de ML (U1, ya en «Max 10 kg») en otra familia no se escribe: se marca el problema.
+    const leer = sql => { const d = new DatabaseSync(config.database, { readOnly: true }); try { return d.prepare(sql).all() } finally { d.close() } }
+    ml.orders[109] = { ...ml.orders[100], id: 109, status: 'paid', shipping: {}, date_closed: new Date(clock).toISOString(), order_items: [{ item: { id: 'MLA5' }, quantity: 1 }] }
+    await hook(sale(109)); await service.idle()
+    clock += 60000
+    await panel('/panel/stock/grupo/borrar', { grupo: '2' })
+    await panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify({ grupos: [{ grupo: 'Temporal', packs_disponibles: 50, vinculos: [{ aviso: 'MLA6', factor: 1 }] }] }) })
+    await service.idle()
+    assert.deepEqual({ ...leer("SELECT id, stock FROM groups WHERE name='Temporal'")[0] }, { id: 2, stock: 50 })
+    assert.match(leer("SELECT problem FROM groups WHERE name='Temporal'")[0].problem, /comparte producto con un aviso de otra familia/)
+    ml.orders[109].status = 'cancelled'
+    await hook(sale(109)); await service.idle()
+    assert.equal(leer("SELECT stock FROM groups WHERE name='Temporal'")[0].stock, 50)
+    await panel('/panel/stock/grupo/borrar', { grupo: '2' })
+    // Volver a «Importado» desde la copia automática (sólo esa familia: la copia trae todas las de la cuenta). La copia guarda
+    // cuándo se tomó y la ronda vuelve a leer las ventas desde ahí: las del hueco, que llegaron sin familia, se descuentan.
+    const copia = JSON.parse(leer("SELECT data FROM backups WHERE reason LIKE 'antes de borrar%Importado%'")[0].data)
+    copia.grupos = copia.grupos.filter(g => g.grupo === 'Importado')
+    clock += 60000
+    // La 120, sin familia y posterior a la copia, no está en su stock: se borra y la ronda la relee si sigue vendida.
+    { const d = new DatabaseSync(config.database); d.prepare('UPDATE accounts SET checked_until=?').run(clock)
+      d.prepare("INSERT INTO sales(account, order_id, group_id, group_name, units, before, after, at) VALUES('7','120',-2,'Importado',1,5,4,?)").run(clock); d.close() }
+    assert.match(decodeURIComponent((await panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify(copia) })).headers.get('location')), /ok=Importadas 1/)
+    assert.equal(leer("SELECT 1 FROM sales WHERE order_id='120'").length, 0)
+    assert.equal(leer('SELECT checked_until FROM accounts')[0].checked_until, copia.consultado * 1000)
+    // La 109 se canceló con la familia borrada: quedó cerrada con el aviso de sumarla a mano, y restaurar no la vuelve a sumar.
+    const [v109] = leer("SELECT group_id, returned, before - after AS d FROM sales WHERE order_id='109'")
+    assert.deepEqual({ ...v109, d: v109.d > 0 }, { group_id: 2, returned: 1, d: true })
+    assert.ok(logs.some(l => l.includes(`venta 109 · cancelada, pero su familia «Importado» ya no existe: sumá ${v109.d} u a mano`)))
+    const antesRonda = leer("SELECT stock FROM groups WHERE name='Importado'")[0].stock
+    ml.search = [109]; await service.blocks.get('stock').round(); ml.search = []
+    assert.equal(leer("SELECT stock FROM groups WHERE name='Importado'")[0].stock, antesRonda)
+    // Una devolución que llega sin familia se avisa una vez y queda cerrada.
+    { const d = new DatabaseSync(config.database); d.prepare("INSERT INTO sales(account, order_id, group_id, group_name, units, before, after, at, returned) VALUES('7','121',-9,'Vieja',2,5,3,?,2)").run(clock); d.close() }
+    ml.claims = { 121: [{ id: 78 }] }; ml.returns = { 78: { subtype: 'return_total', shipments: [{ destination: { name: 'seller_address' }, status: 'delivered' }] } }
+    await service.blocks.get('stock').round(); await service.blocks.get('stock').round()
+    assert.equal(logs.filter(l => /venta 121 · devolución recibida, pero su familia «Vieja» ya no existe: sumá 2 u a mano/.test(l)).length, 1)
+    assert.equal(leer("SELECT returned FROM sales WHERE order_id='121'")[0].returned, 1)
+    // Borrar una familia cuyo id ya tiene una venta sin familia del mismo pedido (de otra borrada antes) no se traba.
+    await panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify({ grupos: [{ grupo: 'Desechable', packs_disponibles: 1, vinculos: [{ aviso: 'MLA9', factor: 1 }] }] }) })
+    await service.idle()
+    const k = leer("SELECT id FROM groups WHERE name='Desechable'")[0].id
+    { const d = new DatabaseSync(config.database); const ins = d.prepare("INSERT INTO sales(account, order_id, group_id, group_name, units, before, after, at) VALUES('7','130',?,?,1,5,4,?)")
+      ins.run(-k, 'Otra', clock); ins.run(k, 'Desechable', clock); d.close() }
+    assert.match(decodeURIComponent((await panel('/panel/stock/grupo/borrar', { grupo: String(k) })).headers.get('location')), /ok=Familia «Desechable» borrada/)
+    assert.deepEqual(leer("SELECT group_id, group_name FROM sales WHERE order_id='130'").map(r => [r.group_id, r.group_name]), [[-k, 'Desechable']])
+    // Una copia anterior a «consultado» trae «exportado»: sólo vuelven las ventas sin familia de antes de esa fecha.
+    { const d = new DatabaseSync(config.database); const ins = d.prepare("INSERT INTO sales(account, order_id, group_id, group_name, units, before, after, at) VALUES('7',?,?,'Legado',1,5,4,?)")
+      ins.run('131', -77, clock - 86400000); ins.run('132', -78, clock - 3 * 86400000); d.close() }
+    await panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify({ exportado: new Date(clock - 2 * 86400000).toISOString(), grupos: [{ grupo: 'Legado', packs_disponibles: 1, vinculos: [{ aviso: 'MLA8', factor: 1 }] }] }) })
+    await service.idle()
+    const legado = leer("SELECT id FROM groups WHERE name='Legado'")[0].id
+    assert.deepEqual(leer("SELECT order_id, group_id FROM sales WHERE group_name='Legado'").map(r => [r.order_id, r.group_id]), [['132', legado]])
+    await panel('/panel/stock/grupo/borrar', { grupo: String(legado) })
+    // Guardar el mismo número con un problema a la vista vuelve a escribir la familia.
+    { const d = new DatabaseSync(config.database); d.prepare("UPDATE groups SET problem='x' WHERE name='Importado'").run(); d.close() }
+    assert.match(decodeURIComponent((await panel('/panel/stock/resumen', { cuenta: '7' })).headers.get('location')), /1 familia\(s\) con problema se vuelven a escribir/)
+    await service.idle()
+    assert.equal(leer("SELECT problem FROM groups WHERE name='Importado'")[0].problem, '')
+    // Tras una venta sólo se baja: si ML ya muestra menos (otra venta en camino), no se repone; queda a la vista.
+    await service.idle()
+    const stockMax = () => leer("SELECT stock FROM groups WHERE name='Max 10 kg'")[0].stock
+    const previo = stockMax()
+    await panel('/panel/stock/resumen', { cuenta: '7', disp_1: '20' }); await service.idle()
+    const s0 = stockMax()
+    ml.items.MLA2.available_quantity = 0
+    ml.orders[113] = { ...ml.orders[104], id: 113, status: 'paid', date_closed: new Date(clock).toISOString(), shipping: { id: 913 }, order_items: [{ item: { id: 'MLA3' }, quantity: 1 }] }
+    await hook(sale(113)); await service.idle()
+    assert.equal(stockMax(), s0 - 4)
+    assert.equal(ml.items.MLA2.available_quantity, 0)
+    assert.match(leer("SELECT problem FROM groups WHERE name='Max 10 kg'")[0].problem, /MLA2: Mercado Libre muestra 0/)
+    // La cancelación sí sube.
+    ml.orders[113].status = 'cancelled'
+    await hook(sale(113)); await service.idle()
+    assert.equal(ml.items.MLA2.available_quantity, Math.floor(s0 / 2))
+    await panel('/panel/stock/resumen', { cuenta: '7', disp_1: String(previo) }); await service.idle()
+    await service.idle()
     // Exportar: el mismo formato que la importación, con stock y aviso por correo.
     const exported = await panel('/panel/stock/exportar?cuenta=7')
     assert.match(exported.headers.get('content-disposition'), /attachment; filename="familias-7-/)

@@ -16,6 +16,13 @@ export default function stock(ctx) {
       units INTEGER NOT NULL, before INTEGER NOT NULL, after INTEGER NOT NULL, at INTEGER NOT NULL, returned INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(account, order_id, group_id));
     CREATE TABLE IF NOT EXISTS fixy(sku TEXT PRIMARY KEY, seen INTEGER NOT NULL, at INTEGER NOT NULL);
+    -- SQLite reusa el id de la última familia: al borrarla (también al quitar la cuenta) sus ventas abiertas quedan con id
+    -- negativo, sin familia, y una cancelación vieja nunca suma a otra. Importar una familia del mismo nombre las vuelve a enlazar.
+    -- OR REPLACE: si ya había una venta sin familia con ese id (de otra familia borrada antes), queda la más nueva.
+    CREATE TRIGGER IF NOT EXISTS familia_borrada AFTER DELETE ON groups BEGIN
+      UPDATE OR REPLACE sales SET group_id=-OLD.id WHERE group_id=OLD.id AND returned<>1; END;
+    -- Las familias borradas antes del disparador dejaron ventas abiertas con su id.
+    UPDATE OR IGNORE sales SET group_id=-group_id WHERE group_id>0 AND returned<>1 AND group_id NOT IN (SELECT id FROM groups);
   `)
   const q = sql => db.prepare(sql)
   for (const column of ['thumb', 'product', 'mlfamily', 'sku']) {
@@ -62,7 +69,7 @@ export default function stock(ctx) {
         }
       }
     } else if (order.status === 'cancelled') {
-      const open = q('SELECT group_id, units FROM sales WHERE account=? AND order_id=? AND returned=0').all(account, String(orderId))
+      const open = q('SELECT group_id, group_name, units, before - after AS debitado FROM sales WHERE account=? AND order_id=? AND returned=0').all(account, String(orderId))
       if (!open.length) return
       if (await leftWarehouse(api, account, order)) {
         q('UPDATE sales SET returned=2, return_checked=0 WHERE account=? AND order_id=? AND returned=0').run(account, String(orderId))
@@ -71,19 +78,22 @@ export default function stock(ctx) {
       }
       for (const sale of open) {
         const back = tx(() => {
-          if (!q('UPDATE sales SET returned=1 WHERE account=? AND order_id=? AND group_id=? AND returned=0').run(account, String(orderId), sale.group_id).changes) return null
           const g = groupRow.get(sale.group_id)
-          if (!g) return null
-          q('UPDATE groups SET stock=stock+? WHERE id=?').run(sale.units, g.id)
+          if (!q('UPDATE sales SET returned=1 WHERE account=? AND order_id=? AND group_id=? AND returned=0').run(account, String(orderId), sale.group_id).changes) return null
+          // Sin familia, el aviso queda cerrado: sumarlas a mano es la única vía (restaurar la familia ya no las vuelve a sumar).
+          if (!g) { log(`venta ${orderId} · cancelada, pero su familia «${sale.group_name}» ya no existe: sumá ${sale.debitado} u a mano`); return null }
+          // Devuelve lo que se descontó de verdad: si la venta recortó en 0, units es más que lo descontado (como el canal web).
+          q('UPDATE groups SET stock=stock+? WHERE id=?').run(sale.debitado, g.id)
           return g
         })
         if (back) {
-          log(`venta ${orderId} · cancelada sin despachar · ${back.name} · +${sale.units} u · stock ${back.stock} → ${back.stock + sale.units}`)
+          log(`venta ${orderId} · cancelada sin despachar · ${back.name} · +${sale.debitado} u · stock ${back.stock} → ${back.stock + sale.debitado}`)
           touched.push(sale.group_id)
         }
       }
     }
-    for (const groupId of touched) await syncGroup(groupId, fast)
+    // Tras una venta sólo se baja: con dos ventas seguidas, procesar la primera no reactiva lo que ML ya agotó.
+    for (const groupId of touched) await syncGroup(groupId, fast, order.status !== 'cancelled')
   }
 
   // Devoluciones en camino: suman al stock cuando llegan al depósito del vendedor. Con reclamo, cuando el tramo
@@ -124,9 +134,10 @@ export default function stock(ctx) {
       const fixy = viaFixy(sale.group_id)
       const units = fixy ? 0 : partial ? Math.min(sale.units, partial.get(sale.group_id) ?? 0) : sale.units
       const g = tx(() => {
-        if (!q('UPDATE sales SET returned=1 WHERE account=? AND order_id=? AND group_id=? AND returned=2').run(account, String(orderId), sale.group_id).changes) return null
         const row = groupRow.get(sale.group_id)
-        if (row && units) q('UPDATE groups SET stock=stock+? WHERE id=?').run(units, row.id)
+        if (!q('UPDATE sales SET returned=1 WHERE account=? AND order_id=? AND group_id=? AND returned=2').run(account, String(orderId), sale.group_id).changes) return null
+        if (!row) { log(`venta ${orderId} · devolución recibida, pero su familia «${sale.group_name}» ya no existe: sumá ${partial ? 'las unidades que volvieron' : `${sale.units} u`} a mano`); return null }
+        if (units) q('UPDATE groups SET stock=stock+? WHERE id=?').run(units, row.id)
         return row
       })
       if (g) {
@@ -141,13 +152,14 @@ export default function stock(ctx) {
     const orders = q('SELECT DISTINCT order_id FROM sales WHERE account=? AND returned=2 AND return_checked < ?').all(account, now() - 6 * 3600000)
     for (const { order_id } of orders) {
       const arrived = await arrivedUnits(account, order_id).catch(e => { log(`devolución ${order_id} · ${e.message}`); return false })
-      if (arrived === false) q('UPDATE sales SET return_checked=? WHERE account=? AND order_id=? AND returned=2').run(now(), account, order_id)
-      else await creditReturn(account, order_id, arrived)
+      if (arrived !== false) await creditReturn(account, order_id, arrived)
+      // Lo que sigue en camino (o sin familia) se vuelve a consultar en 6 h, no en cada ronda.
+      q('UPDATE sales SET return_checked=? WHERE account=? AND order_id=? AND returned=2').run(now(), account, order_id)
     }
   }
 
   // Familias de una cuenta en el formato de «Importar»: sirve de exportación y de copia automática.
-  const familiesOf = account => ({ cuenta: account, exportado: new Date(now()).toISOString(),
+  const familiesOf = account => ({ cuenta: account, exportado: new Date(now()).toISOString(), consultado: Math.floor(now() / 1000),
     grupos: q('SELECT * FROM groups WHERE account=? ORDER BY name').all(account).map(g => ({
       grupo: g.name, packs_disponibles: g.stock, avisar_con: g.alert_below,
       vinculos: q('SELECT item, variation, factor FROM listings WHERE group_id=? ORDER BY factor, item').all(g.id)
@@ -160,13 +172,16 @@ export default function stock(ctx) {
   }
 
   // Deja cada aviso con floor(stock / factor). Corre después de cada venta y en cada ronda:
-  // un aviso perdido o un cambio manual en Mercado Libre se corrige solo.
-  async function syncGroup(groupId, fast = false) {
+  // un aviso perdido o una baja manual en Mercado Libre se corrige sola (con soloBajar, una suba queda como problema).
+  // soloBajar (la ronda de respaldo): una venta que entra mientras corre la ronda ya bajó el aviso en ML pero todavía no
+  // está contada; si la ronda subiera, reactivaría un aviso agotado. ponytail: si una subida legítima falló, queda baja
+  // hasta el próximo evento de esa familia (nunca sobrevende).
+  async function syncGroup(groupId, fast = false, soloBajar = false) {
     const api = fast ? mlUrgent : ml
     const g = groupRow.get(groupId)
     // Sin stock cargado no se toca nada: si no, los avisos recién vinculados quedarían en 0.
     if (!g?.loaded_at) return
-    const rows = q('SELECT * FROM listings WHERE group_id=?').all(groupId)
+    const rows = q('SELECT rowid AS rid, * FROM listings WHERE group_id=?').all(groupId)
     const ids = [...new Set(rows.map(r => r.item))]
     const read = fast ? (await Promise.all(Array.from({ length: Math.ceil(ids.length / 20) }, (_, i) => api(g.account, `/items/bulk?ids=${ids.slice(i * 20, i * 20 + 20).join(",")}`))))
       .flat().filter(e => e?.status_code === 200 && e.body).map(e => e.body) : await itemsByIds(g.account, ids)
@@ -174,6 +189,9 @@ export default function stock(ctx) {
     const problems = []
     const products = new Map()
     let changed = 0
+    // En la ronda y tras una venta no se sube (puede haber otra venta en camino): queda a la vista hasta guardar la familia.
+    const sinSubir = (r, actual) => soloBajar && Math.floor(g.stock / r.factor) > actual &&
+      problems.push(`${r.item}: Mercado Libre muestra ${actual} y el panel ${Math.floor(g.stock / r.factor)}; tocá «Guardar cantidades» para subirlo`)
     const write = async (r, path) => {
       try { await api(g.account, path, 'PUT', { available_quantity: Math.floor(g.stock / r.factor) }); changed++ } catch (e) { problems.push(`${r.item}: ${e.message}`) }
     }
@@ -190,10 +208,11 @@ export default function stock(ctx) {
       }
       const target = Math.floor(g.stock / r.factor)
       if (!item || String(item.seller_id) !== g.account) { problems.push(`${r.item}: no se pudo leer`); continue }
+      if (!r.variation && item.variations?.length) { problems.push(`${r.item}: tiene variantes; vinculá cada variante, no la publicación`); continue }
       if (r.variation) {
         const v = item.variations?.find(x => String(x.id) === r.variation)
         if (!v) { problems.push(`${r.item}: la variante ${r.variation} ya no existe`); continue }
-        if (v.available_quantity !== target) await write(r, `/items/${r.item}/variations/${r.variation}`)
+        if (v.available_quantity !== target && !sinSubir(r, v.available_quantity)) await write(r, `/items/${r.item}/variations/${r.variation}`)
         continue
       }
       // Los avisos del mismo User Product comparten stock: se escribe una vez, en la dirección de venta
@@ -201,9 +220,11 @@ export default function stock(ctx) {
       const product = item.user_product_id
       if (!product) {
         if (item.shipping?.logistic_type === 'fulfillment') problems.push(`${r.item}: es Full, Mercado Libre maneja su stock`)
-        else if (item.available_quantity !== target) await write(r, `/items/${r.item}`)
+        else if (item.available_quantity !== target && !sinSubir(r, item.available_quantity)) await write(r, `/items/${r.item}`)
         continue
       }
+      // El mismo User Product en dos familias: escribe la que lo vinculó primero; la otra queda con el problema a la vista.
+      if (q('SELECT 1 FROM listings l JOIN groups o ON o.id=l.group_id WHERE l.account=? AND l.product=? AND l.group_id<>? AND l.rowid<? AND o.loaded_at>0').get(g.account, product, groupId, r.rid)) { problems.push(`${r.item}: comparte producto con un aviso de otra familia; no se escribe`); continue }
       if (products.has(product)) {
         if (products.get(product) !== target) problems.push(`${r.item}: comparte producto con otro aviso de distinto factor`)
         continue
@@ -214,7 +235,7 @@ export default function stock(ctx) {
         const own = (stock?.locations ?? []).filter(l => l.type === 'selling_address')
         if ((stock?.locations ?? []).some(l => l.type === 'seller_warehouse')) problems.push(`${r.item}: tiene varios depósitos; todavía no se escriben`)
         else if (own.length !== 1) problems.push(`${r.item}: sin stock propio en la dirección de venta (¿Full?)`)
-        else if (own[0].quantity !== target) {
+        else if (own[0].quantity !== target && !sinSubir(r, own[0].quantity)) {
           await api(g.account, `/user-products/${product}/stock/type/selling_address`, 'PUT', { quantity: target }, stock.version)
           changed++
         }
@@ -332,17 +353,17 @@ export default function stock(ctx) {
       })
     } else {
       tx(() => {
-        for (const s of q('SELECT group_id, before-after AS debitado FROM sales WHERE account=? AND order_id=? AND returned=0').all(account, order)) {
-          q('UPDATE sales SET returned=1 WHERE account=? AND order_id=? AND group_id=?').run(account, order, s.group_id)
+        for (const s of q('SELECT group_id, group_name, before-after AS debitado FROM sales WHERE account=? AND order_id=? AND returned=0').all(account, order)) {
           const g = groupRow.get(s.group_id)
-          if (!g) continue
+          q('UPDATE sales SET returned=1 WHERE account=? AND order_id=? AND group_id=?').run(account, order, s.group_id)
+          if (!g) { log(`venta ${order} · cancelada, pero su familia «${s.group_name}» ya no existe: sumá ${s.debitado} u a mano`); continue }
           q('UPDATE groups SET stock=stock+? WHERE id=?').run(s.debitado, g.id)
           log(`venta ${order} · cancelada sin despachar · ${g.name} · +${s.debitado} u · stock ${g.stock} → ${g.stock + s.debitado}`)
           touched.push(g.id)
         }
       })
     }
-    for (const groupId of touched) enqueue(`grupo ${groupId}`, () => syncGroup(groupId, true))
+    for (const groupId of touched) enqueue(`grupo ${groupId}`, () => syncGroup(groupId, true, !!sale))
     return { body: { aplicado: touched.length > 0 } }
   }
 
@@ -357,20 +378,32 @@ export default function stock(ctx) {
   }
   async function roundAccount(a) {
     const started = now()
+    let hasta = started, topado = false
     // 10 minutos de margen: así no se pierden pagos tardíos; lo repetido no descuenta dos veces.
     const from = new Date(a.checked_until - 600000).toISOString()
     for (let offset = 0; ; offset += 50) {
       if (offset >= 10000) {
         // No se avanza la marca: es preferible repetir (no descuenta dos veces) que saltear ventas.
         log(`cuenta ${a.id} · más de 10000 órdenes cambiadas desde ${from}: revisar a mano`)
-        return
+        topado = true
+        break
       }
       const page = await ml(a.id, `/orders/search?seller=${a.id}&order.date_last_updated.from=${encodeURIComponent(from)}&sort=date_asc&limit=50&offset=${offset}`)
-      for (const o of page?.results ?? []) await processOrder(a.id, String(o.id), o)
+      for (const o of page?.results ?? []) {
+        try { await processOrder(a.id, String(o.id), o) } catch (e) {
+          hasta = Math.min(hasta, Date.parse(o.date_last_updated) || 0)
+          log(`error · venta ${o.id} de la cuenta ${a.id} · ${e.message}`)
+        }
+      }
       if (offset + 50 >= (page?.paging?.total ?? 0)) break
     }
-    q('UPDATE accounts SET checked_until=? WHERE id=?').run(started, a.id)
-    for (const g of q('SELECT id FROM groups WHERE account=?').all(a.id)) await syncGroup(g.id)
+    // Una orden fallida frena la marca en su fecha (se reintenta; lo repetido no descuenta dos veces), pero el resto sigue.
+    // ponytail: pasadas 6 h deja de reintentarse sola (queda en el registro), para que la ventana no crezca sin fin.
+    // Sólo si nadie la movió mientras tanto (importar la rebobina para releer ventas del hueco).
+    if (!topado) q('UPDATE accounts SET checked_until=? WHERE id=? AND checked_until=?').run(Math.max(a.checked_until, hasta, started - 6 * 3600000), a.id, a.checked_until)
+    for (const g of q('SELECT id FROM groups WHERE account=?').all(a.id)) {
+      try { await syncGroup(g.id, false, true) } catch (e) { log(`error · familia ${g.id} · ${e.message}`) }
+    }
   }
   let timer = null
   let stopped = false
@@ -400,7 +433,9 @@ export default function stock(ctx) {
         // A mano: la devolución ya está en el depósito aunque Mercado Libre todavía no lo informe.
         const id = account(), order = String(f.get('venta') ?? '')
         if (!q('SELECT 1 FROM sales WHERE account=? AND order_id=? AND returned=2').get(id, order)) throw new Error('Esa devolución ya se sumó o no existe')
+        const sinFamilia = q('SELECT 1 FROM sales WHERE account=? AND order_id=? AND returned=2 AND group_id NOT IN (SELECT id FROM groups)').get(id, order)
         const added = await creditReturn(id, order)
+        if (sinFamilia) throw new Error('La familia de esa venta ya no existe: sumá las unidades a mano')
         return { ok: added ? `Devolución de la venta ${order} sumada al stock` : `Devolución de la venta ${order} marcada: el stock lo suma Fixy cuando la ingresa` }
       }
       case '/panel/stock/resumen': {
@@ -412,17 +447,21 @@ export default function stock(ctx) {
           const text = String(f.get(f.get(all) === 'on' ? name + '_todas' : name) ?? '').trim()
           return text === '' ? null : int(text, 0, 1e6)
         }
-        let changes = 0
+        let changes = 0, rewritten = 0
         for (const g of q('SELECT * FROM groups WHERE account=?').all(id)) {
           f.set('disp', f.get(`disp_${g.id}`) ?? ''); f.set('aviso', f.get(`aviso_${g.id}`) ?? '')
           const stock = value('disp', 'todas_disp')
           const below = value('aviso', 'todas_aviso')
-          if (stock !== null && stock !== g.stock) {
+          if (stock !== null && (stock !== g.stock || !g.loaded_at)) {
             before()
             q('UPDATE groups SET stock=?, loaded=?, loaded_at=?, alerted=0 WHERE id=?').run(stock, stock, now(), g.id)
             log(`${g.name} · stock cargado a mano: ${stock} (antes ${g.stock})`)
             enqueue(`grupo ${g.id}`, () => syncGroup(g.id))
             changes++
+          } else if (g.problem && g.loaded_at) {
+            // Mismo número con un problema a la vista (ML quedó abajo, una escritura falló): guardar lo vuelve a escribir.
+            enqueue(`grupo ${g.id}`, () => syncGroup(g.id))
+            rewritten++
           }
           if (below !== null && below !== g.alert_below) {
             before()
@@ -431,7 +470,7 @@ export default function stock(ctx) {
             changes++
           }
         }
-        return { ok: changes ? `Guardado: ${changes} cambio(s)` : 'No había cambios' }
+        return { ok: changes ? `Guardado: ${changes} cambio(s)` : rewritten ? `Sin cambios de cantidad: ${rewritten} familia(s) con problema se vuelven a escribir` : 'No había cambios' }
       }
       case '/panel/stock/familia/agregar': {
         // Publicaciones elegidas en el buscador: a una familia existente o a una nueva. Todo o nada.
@@ -468,6 +507,7 @@ export default function stock(ctx) {
         if (!name) throw new Error('Poné un nombre')
         if (q('SELECT 1 FROM groups WHERE account=? AND name=? AND id<>?').get(g.account, name, g.id)) throw new Error(`Ya existe la familia «${name}»`)
         q('UPDATE groups SET name=? WHERE id=?').run(name, g.id)
+        q('UPDATE sales SET group_name=? WHERE group_id=?').run(name, g.id)
         return { ok: `Familia renombrada: «${name}»` }
       }
       case '/panel/stock/grupo/borrar': {
@@ -485,6 +525,9 @@ export default function stock(ctx) {
         // El traspaso no pierde ventas: se cuenta desde que se exportó (campo «consultado»), si es de la última hora.
         const since = Number.isSafeInteger(report.consultado) && now() - report.consultado * 1000 >= 0 &&
           now() - report.consultado * 1000 < 3600000 ? report.consultado * 1000 : now()
+        // Hasta cuándo trae descontado el archivo: «consultado» o, en copias anteriores, «exportado».
+        const tomado = report.consultado > 0 && Number.isSafeInteger(report.consultado) ? report.consultado * 1000 : Date.parse(report.exportado)
+        const copia = tomado > 0 ? Math.min(tomado, since) : since
         const created = tx(() => report.grupos.map(g => {
           const name = String(g?.grupo ?? '').trim().slice(0, 80)
           if (!name || !Array.isArray(g.vinculos) || !g.vinculos.length) throw new Error(`«${name}» no trae publicaciones`)
@@ -492,6 +535,12 @@ export default function stock(ctx) {
           const stock = int(g.packs_disponibles, 0, 1e6)
           const gid = Number(q('INSERT INTO groups(account, name, stock, loaded, loaded_at, alert_below) VALUES(?,?,?,?,?,?)')
             .run(id, name, stock, stock, since, int(g.avisar_con ?? 0, 0, 1e6)).lastInsertRowid)
+          // Vuelven las ventas abiertas anteriores a la copia (su descuento ya está en el stock del archivo); las posteriores las
+          // relee la ronda y se descuentan de nuevo. ponytail: se reenlaza por nombre; una familia distinta con el mismo nombre
+          // heredaría sus ventas abiertas.
+          q('UPDATE OR IGNORE sales SET group_id=? WHERE account=? AND group_name=? AND group_id<0 AND at<?').run(gid, id, name, copia)
+          // Las demás no están en el stock del archivo: la ronda relee las del hueco desde «consultado».
+          q('DELETE FROM sales WHERE account=? AND group_name=? AND group_id<0 AND returned<>1').run(id, name)
           for (const l of g.vinculos) {
             const item = String(l?.aviso ?? '').toUpperCase()
             const variation = l?.variante == null ? '' : String(l.variante)
@@ -500,6 +549,8 @@ export default function stock(ctx) {
           }
           return gid
         }))
+        // Las ventas del hueco que llegaron sin familia: la próxima ronda las vuelve a leer desde «consultado».
+        q('UPDATE accounts SET checked_until=MIN(checked_until, ?) WHERE id=?').run(since, id)
         log(`importadas ${created.length} familia(s)`)
         for (const gid of created) enqueue(`grupo ${gid}`, () => syncGroup(gid))
         return { ok: `Importadas ${created.length} familia(s)` }
@@ -560,6 +611,7 @@ export default function stock(ctx) {
     const interval = Number(setting('interval_min', 1))
     const warnings = [
       ...groups.filter(g => g.problem).map(g => `<b>${esc(g.name)}</b>: ${esc(g.problem)}`),
+      ...groups.filter(g => !g.loaded_at).map(g => `<b>${esc(g.name)}</b>: sin stock cargado; el panel no toca sus publicaciones ni cuenta sus ventas hasta que cargues «Disponible para vender» (aunque sea 0).`),
       ...(setting('alert_to', '') && !mailReady ? ['Hay correo para avisos, pero falta la casilla que los envía (SMTP_USER y SMTP_PASS).'] : []),
       ...(interval > 0 && all.length && now() - Number(setting('ultima_ronda', now())) > Math.max(5, 3 * interval) * 60000
         ? [`La revisión de respaldo no corre desde hace ${Math.round((now() - Number(setting('ultima_ronda', 0))) / 60000)} min.`] : []),
