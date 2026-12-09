@@ -25,6 +25,17 @@ export default function stock(ctx) {
     UPDATE OR IGNORE sales SET group_id=-group_id WHERE group_id>0 AND returned<>1 AND group_id NOT IN (SELECT id FROM groups);
   `)
   const q = sql => db.prepare(sql)
+  // Id fijo de cada familia: viaja en las copias y en sus ventas, así restaurar reenlaza aunque se haya renombrado.
+  if (!q("SELECT 1 FROM pragma_table_info('groups') WHERE name='uid'").get()) db.exec(`
+    ALTER TABLE groups ADD COLUMN uid TEXT NOT NULL DEFAULT '';
+    UPDATE groups SET uid=lower(hex(randomblob(16)));
+    ALTER TABLE sales ADD COLUMN group_uid TEXT NOT NULL DEFAULT '';
+    UPDATE sales SET group_uid=COALESCE((SELECT uid FROM groups WHERE id=sales.group_id), '');`)
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS familia_id AFTER INSERT ON groups WHEN NEW.uid='' BEGIN
+      UPDATE groups SET uid=lower(hex(randomblob(16))) WHERE id=NEW.id; END;
+    CREATE TRIGGER IF NOT EXISTS venta_familia_id AFTER INSERT ON sales WHEN NEW.group_uid='' BEGIN
+      UPDATE sales SET group_uid=COALESCE((SELECT uid FROM groups WHERE id=NEW.group_id), '') WHERE rowid=NEW.rowid; END;`)
   for (const column of ['thumb', 'product', 'mlfamily', 'sku']) {
     if (!q("SELECT 1 FROM pragma_table_info('listings') WHERE name=?").get(column)) db.exec(`ALTER TABLE listings ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`)
   }
@@ -161,7 +172,7 @@ export default function stock(ctx) {
   // Familias de una cuenta en el formato de «Importar»: sirve de exportación y de copia automática.
   const familiesOf = account => ({ cuenta: account, exportado: new Date(now()).toISOString(), consultado: Math.floor(now() / 1000),
     grupos: q('SELECT * FROM groups WHERE account=? ORDER BY name').all(account).map(g => ({
-      grupo: g.name, packs_disponibles: g.stock, avisar_con: g.alert_below,
+      id: g.uid, grupo: g.name, packs_disponibles: g.stock, avisar_con: g.alert_below,
       vinculos: q('SELECT item, variation, factor FROM listings WHERE group_id=? ORDER BY factor, item').all(g.id)
         .map(l => ({ aviso: l.item, variante: l.variation || null, factor: l.factor })) })) })
   // Antes de borrar o pisar algo se guarda una copia (las últimas 30 por cuenta).
@@ -522,25 +533,27 @@ export default function stock(ctx) {
         let report
         try { report = JSON.parse(f.get('datos') ?? '') } catch { throw new Error('Pegá el archivo completo') }
         if (!Array.isArray(report?.grupos) || !report.grupos.length) throw new Error('El archivo no trae familias')
-        // El traspaso no pierde ventas: se cuenta desde que se exportó (campo «consultado»), si es de la última hora.
-        const since = Number.isSafeInteger(report.consultado) && now() - report.consultado * 1000 >= 0 &&
-          now() - report.consultado * 1000 < 3600000 ? report.consultado * 1000 : now()
-        // Hasta cuándo trae descontado el archivo: «consultado» o, en copias anteriores, «exportado».
+        // Hasta cuándo trae descontado el archivo: «consultado» o, en copias anteriores, «exportado». Sin fecha, desde ahora.
+        // Sea cual sea su antigüedad, las ventas posteriores se cuentan: la ronda las relee desde ahí.
         const tomado = report.consultado > 0 && Number.isSafeInteger(report.consultado) ? report.consultado * 1000 : Date.parse(report.exportado)
-        const copia = tomado > 0 ? Math.min(tomado, since) : since
+        const copia = tomado > 0 ? Math.min(tomado, now()) : now()
         const created = tx(() => report.grupos.map(g => {
           const name = String(g?.grupo ?? '').trim().slice(0, 80)
           if (!name || !Array.isArray(g.vinculos) || !g.vinculos.length) throw new Error(`«${name}» no trae publicaciones`)
           if (q('SELECT 1 FROM groups WHERE account=? AND name=?').get(id, name)) throw new Error(`Ya existe la familia «${name}»`)
+          const uid = /^[0-9a-f]{32}$/.test(g.id) ? g.id : ''
+          const same = uid && q('SELECT name FROM groups WHERE account=? AND uid=?').get(id, uid)
+          if (same) throw new Error(`«${name}» ya está cargada como «${same.name}»`)
           const stock = int(g.packs_disponibles, 0, 1e6)
-          const gid = Number(q('INSERT INTO groups(account, name, stock, loaded, loaded_at, alert_below) VALUES(?,?,?,?,?,?)')
-            .run(id, name, stock, stock, since, int(g.avisar_con ?? 0, 0, 1e6)).lastInsertRowid)
-          // Vuelven las ventas abiertas anteriores a la copia (su descuento ya está en el stock del archivo); las posteriores las
-          // relee la ronda y se descuentan de nuevo. ponytail: se reenlaza por nombre; una familia distinta con el mismo nombre
-          // heredaría sus ventas abiertas.
-          q('UPDATE OR IGNORE sales SET group_id=? WHERE account=? AND group_name=? AND group_id<0 AND at<?').run(gid, id, name, copia)
-          // Las demás no están en el stock del archivo: la ronda relee las del hueco desde «consultado».
-          q('DELETE FROM sales WHERE account=? AND group_name=? AND group_id<0 AND returned<>1').run(id, name)
+          const gid = Number(q('INSERT INTO groups(account, name, uid, stock, loaded, loaded_at, alert_below) VALUES(?,?,?,?,?,?,?)')
+            .run(id, name, uid, stock, stock, copia, int(g.avisar_con ?? 0, 0, 1e6)).lastInsertRowid)
+          const nuevo = q('SELECT uid FROM groups WHERE id=?').get(gid).uid
+          // Sus ventas sin familia: por id; las de antes del id fijo (sin él), por nombre.
+          const suyas = "account=? AND group_id<0 AND (group_uid=? OR group_uid='' AND group_name=?)"
+          // Vuelven las anteriores a la copia (su descuento ya está en el stock del archivo).
+          q(`UPDATE OR IGNORE sales SET group_id=?, group_name=?, group_uid=? WHERE ${suyas} AND at<?`).run(gid, name, nuevo, id, nuevo, name, copia)
+          // Las demás no están en el stock del archivo: la ronda las relee y las descuenta de nuevo.
+          q(`DELETE FROM sales WHERE ${suyas} AND returned<>1`).run(id, nuevo, name)
           for (const l of g.vinculos) {
             const item = String(l?.aviso ?? '').toUpperCase()
             const variation = l?.variante == null ? '' : String(l.variante)
@@ -549,8 +562,7 @@ export default function stock(ctx) {
           }
           return gid
         }))
-        // Las ventas del hueco que llegaron sin familia: la próxima ronda las vuelve a leer desde «consultado».
-        q('UPDATE accounts SET checked_until=MIN(checked_until, ?) WHERE id=?').run(since, id)
+        q('UPDATE accounts SET checked_until=MIN(checked_until, ?) WHERE id=?').run(copia, id)
         log(`importadas ${created.length} familia(s)`)
         for (const gid of created) enqueue(`grupo ${gid}`, () => syncGroup(gid))
         return { ok: `Importadas ${created.length} familia(s)` }

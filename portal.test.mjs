@@ -510,7 +510,27 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     await service.idle()
     const legado = leer("SELECT id FROM groups WHERE name='Legado'")[0].id
     assert.deepEqual(leer("SELECT order_id, group_id FROM sales WHERE group_name='Legado'").map(r => [r.order_id, r.group_id]), [['132', legado]])
+    // Aunque la copia tenga días, la ronda relee las ventas desde que se tomó y el stock las descuenta.
+    assert.equal(leer('SELECT checked_until FROM accounts')[0].checked_until, clock - 2 * 86400000)
+    assert.equal(leer(`SELECT loaded_at FROM groups WHERE id=${legado}`)[0].loaded_at, clock - 2 * 86400000)
     await panel('/panel/stock/grupo/borrar', { grupo: String(legado) })
+    // Cada familia lleva un id fijo en las copias: restaurar reenlaza por id aunque se haya renombrado, y otra familia
+    // con el mismo nombre no hereda ventas ajenas.
+    const fijo = 'a'.repeat(32)
+    { const d = new DatabaseSync(config.database); d.prepare("INSERT INTO sales(account, order_id, group_id, group_name, group_uid, units, before, after, at) VALUES('7','140',-79,'Viejo',?,1,5,4,?)").run(fijo, clock - 60000); d.close() }
+    const familia = (grupo, extra = {}) => panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify({ consultado: Math.floor(clock / 1000), ...extra,
+      grupos: [{ ...extra.grupo, grupo, packs_disponibles: 1, vinculos: [{ aviso: 'MLA8', factor: 1 }] }] }) })
+    await familia('Viejo'); await service.idle()
+    const viejo = leer("SELECT id, uid FROM groups WHERE name='Viejo'")[0]
+    assert.match(viejo.uid, /^[0-9a-f]{32}$/)
+    assert.equal(leer("SELECT group_id FROM sales WHERE order_id='140'")[0].group_id, -79)
+    await panel('/panel/stock/grupo/borrar', { grupo: String(viejo.id) })
+    assert.equal(JSON.parse(leer("SELECT data FROM backups ORDER BY id DESC LIMIT 1")[0].data).grupos.find(g => g.grupo === 'Viejo').id, viejo.uid)
+    await familia('Renombrado', { grupo: { id: fijo } }); await service.idle()
+    const renombrado = leer("SELECT id FROM groups WHERE name='Renombrado'")[0].id
+    assert.deepEqual(leer("SELECT group_id, group_name, group_uid FROM sales WHERE order_id='140'").map(r => [r.group_id, r.group_name, r.group_uid]), [[renombrado, 'Renombrado', fijo]])
+    assert.match(await failed(familia('Otro nombre', { grupo: { id: fijo } })), /ya está cargada como «Renombrado»/)
+    await panel('/panel/stock/grupo/borrar', { grupo: String(renombrado) })
     // Guardar el mismo número con un problema a la vista vuelve a escribir la familia.
     { const d = new DatabaseSync(config.database); d.prepare("UPDATE groups SET problem='x' WHERE name='Importado'").run(); d.close() }
     assert.match(decodeURIComponent((await panel('/panel/stock/resumen', { cuenta: '7' })).headers.get('location')), /1 familia\(s\) con problema se vuelven a escribir/)
