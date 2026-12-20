@@ -386,9 +386,10 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     assert.ok(logs.some(l => /venta 111 · devolución recibida · .* \+1 u/.test(l)))
     assert.match(await failed(panel('/panel/stock/devolucion', { cuenta: '7', venta: '111' })), /error=Esa devolución ya se sumó/)
 
-    // Fixy: sólo las subidas del SKU del padre suman a la familia; la primera lectura marca desde dónde contar,
-    // las bajas (despachos) no se copian y las devoluciones de una familia con Fixy las suma Fixy al ingresarlas.
-    const fixy = { stock: 50 }
+    // Fixy: las subidas del SKU del padre suman a la familia; la primera lectura marca desde dónde contar,
+    // las bajas (despachos) no se restan, pero la familia nunca queda por encima de Fixy; las devoluciones de una
+    // familia con Fixy las suma Fixy al ingresarlas.
+    const fixy = { stock: 0 }
     fixy.server = createServer(async (req, res) => {
       let body = ''
       for await (const c of req) body += c
@@ -401,13 +402,14 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     try {
       ml.items.MLA1.seller_custom_field = 'SKU-MAX'
       const before = stockOf()
+      fixy.stock = before + 20 // también cuenta ventas que todavía no preparó
       await service.blocks.get('stock').round()
       assert.equal(stockOf(), before, 'primera lectura: sólo marca')
-      assert.match(await (await panel('/panel/stock')).text(), /Fixy SKU-MAX: 50/)
-      fixy.stock = 30
+      assert.match(await (await panel('/panel/stock')).text(), new RegExp(`Fixy SKU-MAX: ${before + 20}`))
+      fixy.stock = before + 5
       await service.blocks.get('stock').round()
-      assert.equal(stockOf(), before, 'los despachos no se copian')
-      fixy.stock = 42
+      assert.equal(stockOf(), before, 'los despachos no se restan')
+      fixy.stock = before + 17
       await service.blocks.get('stock').round()
       assert.equal(stockOf(), before + 12)
       assert.deepEqual([ml.items.MLA2.available_quantity, ml.items.MLA3.available_quantity], [Math.floor((before + 12) / 2), Math.floor((before + 12) / 4)], 'los hijos también')
@@ -418,6 +420,16 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
       await hook(sale(112)); await service.idle()
       assert.match(await failed(panel('/panel/stock/devolucion', { cuenta: '7', venta: '112' })), /lo suma Fixy/)
       assert.equal(stockOf(), before + 11, 'la devolución no se suma dos veces')
+      // Fixy por debajo del panel (cancelación ya preparada, unidad rota): la familia baja a Fixy y los avisos también;
+      // cuando Fixy la reingresa, suma una sola vez.
+      fixy.stock = before + 3
+      await service.blocks.get('stock').round()
+      assert.equal(stockOf(), before + 3, 'nunca por encima de Fixy')
+      assert.equal(ml.items.MLA3.available_quantity, Math.floor((before + 3) / 4))
+      assert.ok(logs.some(l => /Fixy · SKU-MAX · el depósito tiene \d+ y el panel \d+ · .* → /.test(l)))
+      fixy.stock = before + 4
+      await service.blocks.get('stock').round()
+      assert.equal(stockOf(), before + 4, 'el reingreso suma una vez')
       await panel('/panel/stock/resumen', { cuenta: '7', disp_1: String(before) }); await service.idle()
     } finally {
       delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_URL

@@ -272,8 +272,10 @@ export default function stock(ctx) {
   }
 
   // Fixy (fixyToken): si el depósito informa más unidades del SKU de un padre (×1), la diferencia se suma
-  // a su familia y los avisos se actualizan. Las bajas no se copian: las ventas ya bajan el stock desde Mercado Libre.
-  // La primera lectura de cada SKU sólo marca desde dónde contar.
+  // a su familia y los avisos se actualizan. Las bajas de Fixy no se restan (las ventas ya bajan el stock desde
+  // Mercado Libre, y Fixy descuenta recién al preparar), pero la familia nunca queda por encima de Fixy: si Fixy tiene
+  // menos, baja a lo que tiene Fixy (una cancelación ya preparada, una unidad rota o faltante). Sin esto, Mercado Libre
+  // vende una unidad que el depósito no despacha (20/12). La primera lectura de cada SKU marca desde dónde contar.
   // ponytail: un ingreso y un despacho en la misma ronda se compensan (suma de menos, nunca de más); medir por
   // movimientos si Fixy los publica.
   async function fixyRound() {
@@ -303,13 +305,14 @@ export default function stock(ctx) {
       const up = tx(() => {
         const seen = q('SELECT seen FROM fixy WHERE sku=?').get(sku)?.seen
         q('INSERT INTO fixy(sku, seen, at) VALUES(?,?,?) ON CONFLICT(sku) DO UPDATE SET seen=excluded.seen, at=excluded.at').run(sku, units, now())
-        if (seen == null || units <= seen) return null
-        const g = groupRow.get(groupId)
-        q('UPDATE groups SET stock=stock+? WHERE id=?').run(units - seen, groupId)
-        return { g, n: units - seen }
+        const g = groupRow.get(groupId), n = Math.max(0, units - (seen ?? units)), to = Math.min(units, g.stock + n)
+        if (to === g.stock) return null
+        q('UPDATE groups SET stock=? WHERE id=?').run(to, groupId)
+        return { g, n, to }
       })
       if (up) {
-        log(`Fixy · ${sku} · ingreso +${up.n} · ${up.g.name} · stock ${up.g.stock} → ${up.g.stock + up.n}`)
+        log(up.n ? `Fixy · ${sku} · ingreso +${up.n} · ${up.g.name} · stock ${up.g.stock} → ${up.to}`
+          : `Fixy · ${sku} · el depósito tiene ${units} y el panel ${up.g.stock} · ${up.g.name} · stock ${up.g.stock} → ${up.to}`)
         await syncGroup(groupId)
       }
     }
