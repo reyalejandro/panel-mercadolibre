@@ -44,6 +44,10 @@ export default function stock(ctx) {
   const groupRow = q('SELECT * FROM groups WHERE id=?')
   // returned: 0 = vendida, 1 = volvió al stock, 2 = devolución en camino (se suma cuando llega al depósito).
   if (!q("SELECT 1 FROM pragma_table_info('sales') WHERE name='return_checked'").get()) db.exec('ALTER TABLE sales ADD COLUMN return_checked INTEGER NOT NULL DEFAULT 0')
+  // Faltan en el depósito: lo que la familia tenía de más que Fixy al bajarla a Fixy (una cancelación ya preparada que
+  // no se reingresó, una unidad rota o perdida). Una subida de Fixy que no pasa de eso es un reingreso y lo descuenta;
+  // una más grande es mercadería nueva y no lo borra.
+  if (!q("SELECT 1 FROM pragma_table_info('groups') WHERE name='missing'").get()) db.exec('ALTER TABLE groups ADD COLUMN missing INTEGER NOT NULL DEFAULT 0')
   const leftWarehouse = async (api, account, order) => {
     if (!order.shipping?.id) return false
     const s = await api(account, `/shipments/${order.shipping.id}`)
@@ -307,7 +311,7 @@ export default function stock(ctx) {
         q('INSERT INTO fixy(sku, seen, at) VALUES(?,?,?) ON CONFLICT(sku) DO UPDATE SET seen=excluded.seen, at=excluded.at').run(sku, units, now())
         const g = groupRow.get(groupId), n = Math.max(0, units - (seen ?? units)), to = Math.min(units, g.stock + n)
         if (to === g.stock) return null
-        q('UPDATE groups SET stock=? WHERE id=?').run(to, groupId)
+        q('UPDATE groups SET stock=?, missing=max(0, missing + ?) WHERE id=?').run(to, n ? (n <= g.missing ? -n : 0) : g.stock - to, groupId)
         return { g, n, to }
       })
       if (up) {
@@ -588,8 +592,9 @@ export default function stock(ctx) {
     const groups = q('SELECT * FROM groups ORDER BY name').all().filter(mine)
     const rows = q("SELECT * FROM listings ORDER BY factor, CASE product WHEN '' THEN item ELSE product END, item").all()
     const days = q(`SELECT date(at/1000, 'unixepoch', '-3 hours') AS day, account, group_name,
+      (SELECT group_concat(DISTINCT l.sku) FROM listings l WHERE l.group_id=sales.group_id AND l.factor=1 AND l.sku<>'') AS sku,
       SUM(CASE WHEN returned=0 THEN units ELSE 0 END) AS units, SUM(returned=0) AS sales, SUM(CASE WHEN returned=1 THEN units ELSE 0 END) AS back
-      FROM sales WHERE at >= ? GROUP BY 1, 2, 3 ORDER BY 1 DESC, 3`).all(now() - 30 * 86400000).filter(mine)
+      FROM sales WHERE at >= ? GROUP BY 1, 2, 3, 4 ORDER BY 1 DESC, 3`).all(now() - 30 * 86400000).filter(mine)
     const last = q('SELECT * FROM sales WHERE account=? ORDER BY at DESC LIMIT 30').all(shown?.id ?? '')
     const form = (action, fields, button, extra = '') => `<form method="post" action="${action}" ${extra}>${fields}<button>${button}</button></form>`
     const hidden = (name, value) => `<input type="hidden" name="${name}" value="${esc(value)}">`
@@ -649,15 +654,22 @@ export default function stock(ctx) {
         </table>
       </details>`
 
+    // Debería tener: lo disponible, lo que vuelve por devoluciones en camino y lo que falta en el depósito
+    // (cancelaciones ya preparadas sin reingresar, roturas o pérdidas). Si Fixy no llega a ese número, falta mercadería.
+    const total = g => {
+      const back = q('SELECT COALESCE(SUM(units), 0) AS n FROM sales WHERE group_id=? AND returned=2').get(g.id).n
+      return `<b>${g.stock + back + g.missing}</b>${back ? `<small>${back} volviendo</small>` : ''}${g.missing ? `<small class="aviso">${g.missing} faltan en el depósito</small>` : ''}`
+    }
     const summary = a => !groups.length ? '' : form('/panel/stock/resumen', hidden('cuenta', a.id) + `
       <div class="todas">
         <label class="check"><input type="checkbox" name="todas_disp"> Mismo disponible para todas</label><input name="disp_todas" type="number" min="0" placeholder="cantidad">
         <label class="check"><input type="checkbox" name="todas_aviso"> Mismo aviso por correo para todas</label><input name="aviso_todas" type="number" min="0" placeholder="con">
       </div>
-      <div class="tabla"><table><tr><th>Familia</th><th>Cargado</th><th>Ahora</th><th>Disponible para vender</th><th>Avisarme por correo con</th></tr>
+      <div class="tabla"><table><tr><th>Familia</th><th>Cargado</th><th>Ahora</th><th>Debería tener</th><th>Disponible para vender</th><th>Avisarme por correo con</th></tr>
       ${groups.map(g => `<tr><td>${esc(g.name)}${fixyToken(g.account) ? q("SELECT DISTINCT l.sku, f.seen FROM listings l LEFT JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1 AND l.sku<>''").all(g.id)
         .map(s => `<small>Fixy ${esc(s.sku)}: ${s.seen ?? 'sin leer'}</small>`).join('') : ''}${g.problem ? '<small class="aviso">Revisar abajo</small>' : ''}</td>
         <td>${g.loaded}<small>${date(g.loaded_at)}</small></td><td><b>${g.stock}</b><small>${g.loaded_at && g.loaded >= g.stock ? `${g.loaded - g.stock} vendidas` : ''}</small></td>
+        <td>${total(g)}</td>
         <td><input name="disp_${g.id}" type="number" min="0" placeholder="${g.stock}"></td>
         <td><input name="aviso_${g.id}" type="number" min="0" value="${g.alert_below || ''}" placeholder="sin aviso"></td></tr>`).join('')}
       </table></div>`, 'Guardar cantidades', 'class="caja"')
@@ -691,8 +703,8 @@ ${shown ? `<details class="bloque" id="cantidades" open><summary><h2>Cantidades 
 ${returning.length ? `<details class="bloque" id="devoluciones" open><summary><h2>Devoluciones en camino</h2></summary><div class="caja tabla"><p>Se suman al stock solas cuando Mercado Libre informa que llegaron a tu depósito. Si ya la tenés, sumala a mano.</p>
 <table><tr><th>Venta</th><th>Familia</th><th>Unidades</th><th></th></tr>${returning.map(r => `<tr><td>${esc(r.order_id)}<small>${date(r.at)}</small></td><td>${esc(r.group_name)}</td><td>+${r.units}</td>
 <td>${form('/panel/stock/devolucion', hidden('cuenta', shown.id) + hidden('venta', r.order_id), 'Ya la recibí')}</td></tr>`).join('')}</table></div></details>` : ''}
-<details class="bloque" id="dias" open><summary><h2>Descontado por día (últimos 30)</h2></summary><div class="caja tabla"><table><tr><th>Día</th><th>Familia</th><th>Unidades</th><th>Ventas</th><th>Devueltas</th></tr>
-${days.map(d => `<tr><td>${d.day}</td><td>${esc(d.group_name)}</td><td>${d.units}</td><td>${d.sales}</td><td>${d.back || ''}</td></tr>`).join('') || '<tr><td colspan="5">Sin ventas todavía.</td></tr>'}</table></div></details>
+<details class="bloque" id="dias" open><summary><h2>Descontado por día (últimos 30)</h2></summary><div class="caja tabla"><table><tr><th>Día</th><th>SKU</th><th>Familia</th><th>Unidades</th><th>Ventas</th><th>Canceladas o devueltas</th></tr>
+${days.map(d => `<tr><td>${d.day}</td><td>${esc(d.sku ?? '')}</td><td>${esc(d.group_name)}</td><td>${d.units}</td><td>${d.sales}</td><td>${d.back || ''}</td></tr>`).join('') || '<tr><td colspan="6">Sin ventas todavía.</td></tr>'}</table></div></details>
 <details class="bloque" id="ventas" open><summary><h2>Últimas ventas</h2></summary><div class="caja tabla"><table><tr><th>Hora</th><th>Venta</th><th>Familia</th><th>Unidades</th><th>Stock</th></tr>
 ${last.map(s => `<tr><td>${date(s.at)}</td><td>${esc(s.order_id)}</td><td>${esc(s.group_name)}</td><td>${s.returned === 1 ? '+' : '−'}${s.units}</td><td>${s.before} → ${s.after}${s.returned === 1 ? ' (cancelada, devuelta)' : s.returned === 2 ? ' (devolución en camino)' : ''}</td></tr>`).join('') || '<tr><td colspan="5">Sin ventas todavía.</td></tr>'}</table></div></details>
 <details class="bloque" id="respaldo"><summary><h2>Revisión de respaldo</h2></summary>${form('/panel/stock/intervalo', `${shown ? hidden('cuenta', shown.id) : ''}<label>Revisar ventas cada (minutos, 0 = sólo webhook)<input name="intervalo" type="number" min="0" max="1440" value="${esc(interval)}"></label>`, 'Guardar', 'class="caja fila"')}</details>`

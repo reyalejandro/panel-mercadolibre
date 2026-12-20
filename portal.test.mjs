@@ -425,11 +425,15 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
       fixy.stock = before + 3
       await service.blocks.get('stock').round()
       assert.equal(stockOf(), before + 3, 'nunca por encima de Fixy')
+      const page = await (await panel('/panel/stock')).text()
+      assert.match(page, /8 faltan en el depósito/, 'lo que tenía de más queda anotado')
+      assert.match(page, /<th>SKU<\/th>[\s\S]*<td>SKU-MAX<\/td>/, 'descontado por día con el SKU')
       assert.equal(ml.items.MLA3.available_quantity, Math.floor((before + 3) / 4))
       assert.ok(logs.some(l => /Fixy · SKU-MAX · el depósito tiene \d+ y el panel \d+ · .* → /.test(l)))
       fixy.stock = before + 4
       await service.blocks.get('stock').round()
       assert.equal(stockOf(), before + 4, 'el reingreso suma una vez')
+      assert.match(await (await panel('/panel/stock')).text(), /7 faltan en el depósito/, 'el reingreso descuenta lo que faltaba')
       await panel('/panel/stock/resumen', { cuenta: '7', disp_1: String(before) }); await service.idle()
     } finally {
       delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_URL
