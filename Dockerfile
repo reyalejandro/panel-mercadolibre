@@ -1,5 +1,5 @@
 # Portal: Node 26 sin dependencias. Los bloques se bajan de GitHub al arrancar (quedan en /data/bloques).
-FROM node:26.14.0-alpine
+FROM node:26.15.0-alpine
 WORKDIR /app
 COPY portal.mjs ./
 RUN mkdir /data && chown node /data
