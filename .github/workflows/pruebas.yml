@@ -35,13 +35,10 @@ jobs:
     steps:
       - id: meta
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-      # Mayores y prerelease: se asignan al dueño (GitHub le manda un correo) con las notas de versión en el PR.
+      # Mayores y prerelease: quedan como PR abierto, sin asignar ni comentar (cada cosa mandaba un correo; dueño, 24/12).
       - run: |
           if [ "$TIPO" != version-update:semver-major ] && echo "${DEPENDENCIAS:-null}" | jq -e 'type == "array" and length > 0 and all(.[]; (.newVersion // "") | test("-(alpha|beta|rc|snapshot|dev|next|canary|preview|pre)"; "i") | not)' >/dev/null; then
             gh pr merge --squash --delete-branch "$PR"
-          else
-            gh pr edit "$PR" --add-assignee reyalejandro
-            gh pr comment "$PR" --body "Versión mayor o de prueba: no se integra sola. Arriba están las notas de versión y los cambios; pedí que se pruebe con el laboratorio antes de integrarla."
           fi
         env:
           TIPO: ${{ steps.meta.outputs.update-type }}
