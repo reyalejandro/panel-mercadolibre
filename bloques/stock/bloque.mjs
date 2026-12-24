@@ -54,6 +54,15 @@ export default function stock(ctx) {
     return ['shipped', 'delivered', 'not_delivered'].includes(s?.status)
   }
 
+  // Vuelve al stock lo de una cancelación sin despachar, sin pasar lo último que informó Fixy: si el depósito ya la había
+  // preparado, falta hasta que la reingrese (21/12: Mercado Libre mostró 3 durante un minuto con 1 en el depósito).
+  function volver(g, n) {
+    const tope = viaFixy(g.id) ? q('SELECT MIN(f.seen) AS n FROM listings l JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1').get(g.id).n : Infinity
+    const to = Math.max(g.stock, Math.min(g.stock + n, tope)), falta = g.stock + n - to
+    q('UPDATE groups SET stock=?, missing=missing+? WHERE id=?').run(to, falta, g.id)
+    return `+${to - g.stock} u · stock ${g.stock} → ${to}${falta ? ` · ${falta} u esperan que Fixy las reingrese` : ''}`
+  }
+
   // fast: la venta llegó por aviso y sus consultas pasan antes que el trabajo de fondo.
   async function processOrder(account, orderId, found = null, fast = false) {
     const api = fast ? mlUrgent : ml
@@ -98,11 +107,10 @@ export default function stock(ctx) {
           // Sin familia, el aviso queda cerrado: sumarlas a mano es la única vía (restaurar la familia ya no las vuelve a sumar).
           if (!g) { log(`venta ${orderId} · cancelada, pero su familia «${sale.group_name}» ya no existe: sumá ${sale.debitado} u a mano`); return null }
           // Devuelve lo que se descontó de verdad: si la venta recortó en 0, units es más que lo descontado (como el canal web).
-          q('UPDATE groups SET stock=stock+? WHERE id=?').run(sale.debitado, g.id)
-          return g
+          return { name: g.name, detalle: volver(g, sale.debitado) }
         })
         if (back) {
-          log(`venta ${orderId} · cancelada sin despachar · ${back.name} · +${sale.debitado} u · stock ${back.stock} → ${back.stock + sale.debitado}`)
+          log(`venta ${orderId} · cancelada sin despachar · ${back.name} · ${back.detalle}`)
           touched.push(sale.group_id)
         }
       }
@@ -375,8 +383,7 @@ export default function stock(ctx) {
           const g = groupRow.get(s.group_id)
           q('UPDATE sales SET returned=1 WHERE account=? AND order_id=? AND group_id=?').run(account, order, s.group_id)
           if (!g) { log(`venta ${order} · cancelada, pero su familia «${s.group_name}» ya no existe: sumá ${s.debitado} u a mano`); continue }
-          q('UPDATE groups SET stock=stock+? WHERE id=?').run(s.debitado, g.id)
-          log(`venta ${order} · cancelada sin despachar · ${g.name} · +${s.debitado} u · stock ${g.stock} → ${g.stock + s.debitado}`)
+          log(`venta ${order} · cancelada sin despachar · ${g.name} · ${volver(g, s.debitado)}`)
           touched.push(g.id)
         }
       })

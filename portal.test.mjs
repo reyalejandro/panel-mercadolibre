@@ -434,6 +434,25 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
       await service.blocks.get('stock').round()
       assert.equal(stockOf(), before + 4, 'el reingreso suma una vez')
       assert.match(await (await panel('/panel/stock')).text(), /7 faltan en el depósito/, 'el reingreso descuenta lo que faltaba')
+      // Cancelación sin despachar: si Fixy todavía cuenta la unidad vuelve enseguida; si ya la había preparado, no se
+      // ofrece hasta que Fixy la reingrese (21/12: Mercado Libre mostró 3 con 1 en el depósito).
+      const cancelar = async (id, preparada) => {
+        ml.orders[id] = { ...ml.orders[100], id, status: 'paid', shipping: { id: 800 + id }, date_closed: new Date(clock).toISOString(), order_items: [{ item: { id: 'MLA1' }, quantity: 2 }] }
+        await hook(sale(id)); await service.idle()
+        if (preparada) { fixy.stock -= 2; await service.blocks.get('stock').round() }
+        assert.equal(stockOf(), before + 2)
+        ml.orders[id].status = 'cancelled'; ml.shipments[800 + id] = 'ready_to_ship'
+        await hook(sale(id)); await service.idle()
+      }
+      await cancelar(160, false)
+      assert.equal(stockOf(), before + 4, 'Fixy no la había preparado: vuelve enseguida')
+      await cancelar(161, true)
+      assert.equal(stockOf(), before + 2, 'ya preparada: espera el reingreso')
+      assert.match(await (await panel('/panel/stock')).text(), /9 faltan en el depósito/)
+      fixy.stock += 2
+      await service.blocks.get('stock').round()
+      assert.equal(stockOf(), before + 4, 'suma una sola vez, al reingresarla')
+      assert.match(await (await panel('/panel/stock')).text(), /7 faltan en el depósito/)
       await panel('/panel/stock/resumen', { cuenta: '7', disp_1: String(before) }); await service.idle()
     } finally {
       delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_URL
@@ -713,6 +732,13 @@ test('canal web: venta y cancelación una sola vez, saldo por SKU y Fixy con el 
     assert.deepEqual(shown(), [0, 0])
     await canal('cancelacion', { pedido: 'order_04' })
     assert.deepEqual(shown(), [26, 13])
+
+    // Pedido web cancelado cuando el depósito ya lo había preparado: tampoco supera a Fixy.
+    await canal('venta', { pedido: 'order_05', items: [{ sku: '1656F-MAX', unidades: 4 }] })
+    fixy.stock = 22
+    await service.blocks.get('stock').round()
+    await canal('cancelacion', { pedido: 'order_05' })
+    assert.deepEqual(shown(), [22, 11])
   } finally {
     other.close()
     delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_TOKEN_7; delete process.env.FIXY_API_URL
