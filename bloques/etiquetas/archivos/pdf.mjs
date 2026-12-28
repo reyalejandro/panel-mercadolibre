@@ -1,6 +1,6 @@
 // Separar, acomodar en A4 y dibujar etiquetas oficiales. Misma lógica que «Etiquetas MeLi» (Interfaz/pdf.mjs),
 // con rutas relativas y sin el panel de productos agregado (el que trae Mercado Libre se conserva o se recorta).
-import { layout, A4, MM } from './layout.mjs'
+import { layout, MM } from './layout.mjs'
 import { regions, nativeGuideTop } from './recortes.mjs'
 import * as pdfjs from './lib/pdf.mjs'
 
@@ -64,12 +64,12 @@ export function planThermal(labels, settings = {}) {
     const scale = Math.min(1, w / lw, h / lh), width = lw * scale, height = lh * scale
     return [{ label, index, scale, turn, width, height, x: (ROTULO.width - width) / 2, y: (ROTULO.height - height) / 2 }]
   })
-  return { pages, size: ROTULO, minScale: pages.length ? Math.min(...pages.map(p => p[0].scale)) : 1 }
+  return { pages, sheet: ROTULO, minScale: pages.length ? Math.min(...pages.map(p => p[0].scale)) : 1 }
 }
 
 export async function compose(labels, perSheet, settings = {}) {
   const result = settings.thermal ? planThermal(labels, settings) : plan(labels, perSheet, settings)
-  const sheet = settings.thermal ? ROTULO : A4
+  const { sheet } = result
   const { PDFDocument, degrees, pushGraphicsState, popGraphicsState, concatTransformationMatrix } = await PDFLib()
   const output = await PDFDocument.create(), sources = new Map()
   for (const items of result.pages) {

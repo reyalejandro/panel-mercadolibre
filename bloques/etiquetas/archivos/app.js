@@ -192,8 +192,8 @@ function start(root) {
         s.busy = 'Armando las hojas…'; draw()
         const found = await extract(bytes, { name: 'Mercado Libre', key: 'ml' + Date.now() })
         const termica = s.formato === 'termica'
-        const { bytes: pdf } = await compose(found, s.porHoja, { includeProducts: s.productos, thermal: termica })
-        if (print) await printPdf(pdf, termica)
+        const { bytes: pdf, plan: { sheet } } = await compose(found, s.porHoja, { includeProducts: s.productos, thermal: termica })
+        if (print) await printPdf(pdf, termica, sheet.height > sheet.width)
         else save(new Blob([pdf], { type: 'application/pdf' }), `etiquetas-${dia(Date.now())}.pdf`)
       }
       s.busy = ''; s.selected.clear(); load()
@@ -204,10 +204,11 @@ function start(root) {
     document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000)
   }
   // Imprimir: las páginas a 300 ppp en una capa que sólo existe para la impresora, con la medida del papel elegido.
-  async function printPdf(pdf, termica) {
+  async function printPdf(pdf, termica, vertical) {
     const layer = document.getElementById('et-impresion') ?? document.body.appendChild(h('div', { id: 'et-impresion', 'aria-hidden': 'true' }))
     const papel = document.getElementById('et-papel') ?? document.head.appendChild(h('style', { id: 'et-papel' }))
     papel.textContent = termica ? '@page{size:100mm 150mm;margin:0}#et-impresion canvas{width:100mm;height:150mm}'
+      : vertical ? '@page{size:A4 portrait;margin:0}#et-impresion canvas{width:210mm;height:297mm}'
       : '@page{size:A4 landscape;margin:0}#et-impresion canvas{width:297mm;height:210mm}'
     layer.replaceChildren()
     await render(pdf, layer, { scale: 300 / 72 })
