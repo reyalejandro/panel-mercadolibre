@@ -80,7 +80,7 @@
 .et-formato button{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 12px;border-radius:9px;border:0;background:transparent;font:600 14px system-ui;color:var(--tinta);cursor:pointer}
 .et-formato button[aria-pressed=true]{background:var(--papel);box-shadow:0 1px 0 rgba(255,255,255,.6) inset,0 1px 3px rgba(60,40,20,.18)}
 .et-formato i{display:inline-block;border:1.5px solid currentColor;border-radius:2px}
-.et-papel-a4{width:14px;height:10px}.et-papel-termica{width:9px;height:13px}.et-papel-zpl{width:9px;height:13px;border-style:dashed!important}
+.et-papel-a4{width:10px;height:14px}.et-papel-termica{width:9px;height:13px}.et-papel-zpl{width:9px;height:13px;border-style:dashed!important}
 .et-variante{display:inline-flex;flex-direction:row;align-items:center;gap:8px;font-size:13px;color:var(--suave)}
 .et-variante select{min-height:40px}
 .et-variante input{accent-color:var(--acento)}

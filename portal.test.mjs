@@ -987,29 +987,21 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
   }
 })
 
-test('etiquetas: la hoja A4 va vertical u horizontal según convenga', async () => {
+test('etiquetas: en la hoja A4 van derechas o de costado, como salgan más grandes', async () => {
   const { layout, A4 } = await import('./bloques/etiquetas/archivos/layout.mjs')
+  assert.ok(A4.height > A4.width, 'papel vertical')
   const mm = 72 / 25.4
-  const hoja = (n, w = 100, h = 150) => {
-    const labels = Array.from({ length: n }, () => ({ width: w * mm, height: h * mm }))
-    const { sheet, pages, minScale } = layout(labels, n)
-    for (const p of pages.flat()) assert.ok(p.x >= 0 && p.y >= 0 && p.x + p.width <= sheet.width + .01 && p.y + p.height <= sheet.height + .01, 'entra en la hoja')
-    return { vertical: sheet.width < sheet.height, giradas: pages.flat().filter(p => p.turn).length, minScale }
-  }
-  // Mismo tamaño en las dos: gana la hoja que las deja derechas; si las dos las dejan derechas, horizontal.
-  assert.deepEqual([1, 2, 3, 4, 6, 8, 10, 12, 15].map(n => hoja(n).vertical), [false, false, true, true, false, false, false, true, true])
-  assert.deepEqual([1, 2, 3, 4, 6, 8, 10, 12, 15].map(n => hoja(n).giradas), Array(9).fill(0))
-  // Depende de la medida real: con el detalle de productos son más altas y tres entran mejor de costado.
-  assert.equal(hoja(3, 95, 190).vertical, false)
-  assert.equal(hoja(2, 150, 100).vertical, true)
-  // Ninguna otra grilla, en ninguna de las dos posiciones, las deja más grandes.
+  const etiquetas = (n, w, h) => Array.from({ length: n }, () => ({ width: w * mm, height: h * mm }))
+  const giradas = (n, w, h) => layout(etiquetas(n, w, h), n).pages.flat().filter(p => p.turn).length
+  assert.equal(giradas(4, 94, 190), 0)
+  assert.equal(giradas(3, 94, 190), 3)
+  assert.equal(giradas(2, 150, 100), 0)
   for (const [w, h] of [[100, 150], [97, 146], [94, 190], [150, 100], [100, 100], [60, 200]]) for (let n = 1; n <= 20; n++) {
-    const labels = Array.from({ length: n }, () => ({ width: w * mm, height: h * mm })), elegida = layout(labels, n).minScale
-    for (let columns = 1; columns <= n; columns++) assert.ok(elegida > layout(labels, n, { columns }).minScale - 2e-3, `${w}×${h}, ${n} por hoja, ${columns} columnas`)
+    const labels = etiquetas(n, w, h), { pages, minScale } = layout(labels, n)
+    for (const p of pages.flat()) assert.ok(p.x >= 0 && p.y >= 0 && p.x + p.width <= A4.width + .01 && p.y + p.height <= A4.height + .01, 'entra en la hoja')
+    // Ninguna otra grilla las deja más grandes.
+    for (let columns = 1; columns <= n; columns++) assert.ok(minScale > layout(labels, n, { columns }).minScale - 1e-6, `${w}×${h}, ${n} por hoja, ${columns} columnas`)
   }
-  // Más grande manda, aunque queden giradas.
-  assert.ok(hoja(20).vertical && hoja(20).minScale > .38)
-  assert.ok(A4.width > A4.height)
 })
 
 test('bloques desde GitHub: versión fija, sólo de la cuenta dueña, copia guardada si GitHub no responde', async () => {

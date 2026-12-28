@@ -13,6 +13,7 @@ const h = (tag, attrs = {}, ...children) => {
   el.append(...children.flat().filter(c => c != null && c !== false))
   return el
 }
+const IPHONE = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) // el iPad se presenta como Mac
 const pesos = n => '$ ' + Math.round(n).toLocaleString('es-AR')
 const AR = 3 * 3600000
 const dia = ms => new Date(ms - AR).toISOString().slice(0, 10)
@@ -30,7 +31,7 @@ function start(root) {
   const account = root.dataset.cuenta
   const hoy = dia(Date.now())
   const s = { desde: hoy, hasta: hoy, estado: 'imprimir', rows: [], selected: new Set(), cutoff: null, formato: '', porHoja: 3, productos: true,
-    busy: '', error: '', loading: true, more: false }
+    busy: '', error: '', loading: true, more: false, listo: null }
 
   // ---- Estructura fija
   const aviso = h('p', { class: 'et-aviso', role: 'status', 'aria-live': 'polite' })
@@ -49,7 +50,7 @@ function start(root) {
   const productos = h('label', { class: 'et-variante' }, h('input', { type: 'checkbox', checked: true, onchange: e => { s.productos = e.target.checked } }), 'Con el detalle de productos')
   const reduccion = h('small', { class: 'et-reduccion' })
   const descargar = h('button', { class: 'et-sec', onclick: () => run(false) }, 'Descargar')
-  const imprimir = h('button', { class: 'et-boton', onclick: () => run(true) })
+  const imprimir = h('button', { class: 'et-boton', onclick: () => s.listo && !s.selected.size ? abrir() : run(true) })
   const todas = h('button', { class: 'et-link', onclick: () => { const elegibles = visibles().filter(elegible).map(r => r.shipment)
     s.selected = new Set(elegibles.every(id => s.selected.has(id)) ? [] : elegibles); draw() } })
 
@@ -105,11 +106,13 @@ function start(root) {
     reduccion.textContent = `Se achican al ${Math.round(escala * 100)} %: probá que el código se lea antes de despachar.`
     const n = elegidas.length
     const hojas = s.formato === 'a4' ? Math.ceil(n / s.porHoja) : n
-    imprimir.disabled = descargar.disabled = !n || !!s.busy
+    const listo = s.listo && !s.selected.size
+    descargar.disabled = !n || !!s.busy
+    imprimir.disabled = descargar.disabled && !listo
     imprimir.hidden = s.formato === 'zpl'
     descargar.className = s.formato === 'zpl' ? 'et-boton' : 'et-sec'
     descargar.textContent = s.formato === 'zpl' ? (n ? `Descargar ${plural(n, 'etiqueta', 'etiquetas')} ZPL` : 'Elegí ventas') : 'Descargar PDF'
-    imprimir.textContent = !n ? 'Elegí ventas' : `Imprimir ${plural(n, 'etiqueta', 'etiquetas')}${s.formato === 'a4' ? ` · ${plural(hojas, 'hoja', 'hojas')}` : ''}`
+    imprimir.textContent = listo ? 'Abrir para imprimir' : !n ? 'Elegí ventas' : `Imprimir ${plural(n, 'etiqueta', 'etiquetas')}${s.formato === 'a4' ? ` · ${plural(hojas, 'hoja', 'hojas')}` : ''}`
   }
 
   // Cabecera: el próximo corte de hoy y el resumen del período.
@@ -199,24 +202,30 @@ function start(root) {
         s.busy = 'Armando las hojas…'; draw()
         const found = await extract(bytes, { name: 'Mercado Libre', key: 'ml' + Date.now() })
         const termica = s.formato === 'termica'
-        const { bytes: pdf, plan: { sheet } } = await compose(found, s.porHoja, { includeProducts: s.productos, thermal: termica })
-        if (print) await printPdf(pdf, termica, sheet.height > sheet.width)
-        else save(new Blob([pdf], { type: 'application/pdf' }), `etiquetas-${dia(Date.now())}.pdf`)
+        const { bytes: pdf } = await compose(found, s.porHoja, { includeProducts: s.productos, thermal: termica })
+        const archivo = new File([pdf], `etiquetas-${dia(Date.now())}.pdf`, { type: 'application/pdf' })
+        if (!print) save(archivo, archivo.name)
+        else if (IPHONE && navigator.canShare?.({ files: [archivo] })) s.listo = archivo
+        else await printPdf(pdf, termica)
       }
       s.busy = ''; s.selected.clear(); load()
     } catch (e) { s.busy = ''; s.error = 'No se pudieron traer las etiquetas: ' + e.message; draw() }
+  }
+  // En iPhone, Safari encoge la página al imprimirla: se le pasa el PDF, que sale a tamaño real. Sólo deja hacerlo con un toque.
+  async function abrir() {
+    try { await navigator.share({ files: [s.listo] }); s.listo = null; draw() }
+    catch (e) { if (e.name !== 'AbortError') save(s.listo, s.listo.name) }
   }
   function save(blob, name) {
     const a = h('a', { href: URL.createObjectURL(blob), download: name })
     document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000)
   }
   // Imprimir: las páginas a 300 ppp en una capa que sólo existe para la impresora, con la medida del papel elegido.
-  async function printPdf(pdf, termica, vertical) {
+  async function printPdf(pdf, termica) {
     const layer = document.getElementById('et-impresion') ?? document.body.appendChild(h('div', { id: 'et-impresion', 'aria-hidden': 'true' }))
     const papel = document.getElementById('et-papel') ?? document.head.appendChild(h('style', { id: 'et-papel' }))
     papel.textContent = termica ? '@page{size:100mm 150mm;margin:0}#et-impresion canvas{width:100mm;height:150mm}'
-      : vertical ? '@page{size:A4 portrait;margin:0}#et-impresion canvas{width:210mm;height:297mm}'
-      : '@page{size:A4 landscape;margin:0}#et-impresion canvas{width:297mm;height:210mm}'
+      : '@page{size:A4 portrait;margin:0}#et-impresion canvas{width:210mm;height:297mm}'
     layer.replaceChildren()
     await render(pdf, layer, { scale: 300 / 72 })
     addEventListener('afterprint', () => layer.replaceChildren(), { once: true })
