@@ -164,6 +164,8 @@ export default function inicio(ctx) {
       }
       if (periods) save('cargos_cuenta_' + account, now())
     }
+    const reputation = (await ml(account, `/users/${account}`).catch(() => null))?.seller_reputation
+    if (reputation) save('reputacion_' + account, JSON.stringify(reputation))
     progress = { ...progress, running: false, at: now() }
   }
   const sync = () => background('inicio', async () => { for (const a of accounts()) await syncAccount(a.id).catch(e => log(`inicio · cuenta ${a.id} · ${e.message}`)) })
@@ -341,6 +343,20 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
 </section>`
   }
 
+  // Lo que Mercado Libre cuenta para la reputación. Con la cuenta protegida cuenta menos de lo que pasó: lo real viene en `excluded`.
+  function reputationSection(account) {
+    const r = JSON.parse(setting('reputacion_' + account, '{}')), m = r.metrics
+    if (!m) return ''
+    const color = { '1_red': 'rojo', '2_orange': 'naranja', '3_yellow': 'amarillo', '4_light_green': 'verde claro', '5_green': 'verde' }[r.level_id] ?? 'todavía sin color'
+    const days = x => String(x?.period ?? '').replace('days', 'días')
+    return `<section class="ini-panel" id="reputacion"><h2>Reputación: ${color}</h2>
+<div class="ini-cifras">${[['claims', 'Reclamos y devoluciones'], ['delayed_handling_time', 'Despachos demorados'], ['cancellations', 'Canceladas por vos']].map(([k, name]) => {
+      const x = m[k] ?? {}, real = x.excluded?.real_value
+      return `<div><span>${name}</span><b>${Number(x.value) || 0}</b><small>${pct(Number(x.rate) || 0, 1)} · ${esc(days(x))}${real > (x.value ?? 0) ? ` · ${Number(real)} en total, sin afectar por la protección` : ''}</small></div>`
+    }).join('')}</div>
+<p class="ini-nota">Las que afectan tu reputación, sobre ${Number(m.sales?.completed) || 0} ventas concretadas en ${esc(days(m.sales))}.</p></section>`
+  }
+
   // ---- Formularios
   async function route({ method, path, form: f, params, account }) {
     if (method === 'GET' && path === '/panel/inicio/compradores.csv') {
@@ -459,6 +475,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
 </div>
 ${coverage.length ? `<section class="ini-panel"><h2>Stock por familia</h2><div class="ini-familias">${coverage.map(g => `<a href="/panel/stock?cuenta=${esc(shown.id)}#fam-${g.id}">
   <span>${esc(g.name)}</span><b>${g.stock}</b><small>${g.days === null ? 'sin ventas en 14 días' : g.days >= 60 ? 'más de 2 meses' : `~${Math.max(1, Math.round(g.days))} día(s)`}</small></a>`).join('')}</div></section>` : ''}
+${reputationSection(shown.id)}
 ${returningSection(shown.id, params)}`
     }
 

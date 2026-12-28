@@ -73,6 +73,7 @@ function fakeMercadoLibre() {
     if (req.headers.authorization !== 'Bearer a' + state.refreshes) return json({}, 401)
     if (state.busy > 0) { state.busy--; return json({ error: 'too_many_requests' }, 429) }
     if (url.pathname === '/users/me') return json({ id: 7, nickname: 'MASTERPET' })
+    if (url.pathname === '/users/7') return json({ id: 7, seller_reputation: state.reputation })
     if (url.pathname === '/users/7/items/search') {
       assert.equal(url.searchParams.get('search_type'), 'scan')
       return json(url.searchParams.get('scroll_id') ? { results: [] }
@@ -1147,6 +1148,8 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     ml.accountDetails = [detail(1, 'PADS', 10000), detail(2, 'BPAD', 2000), detail(3, 'CVFV', 12924.95, 501),
       { ...detail(4, 'CESM', 15999), charge_info: { ...detail(4, 'CESM', 15999).charge_info, transaction_detail: 'Cargo por mantenimiento de Mi página' } },
       { ...detail(5, 'BESM', 15999), charge_info: { ...detail(5, 'BESM', 15999).charge_info, transaction_detail: 'Anulación del cargo por mantenimiento de Mi página' } }]
+    const metric = (value, rate, excluded) => ({ period: '60 days', value, rate, ...(excluded ? { excluded } : {}) })
+    ml.reputation = { level_id: '5_green', metrics: { sales: { period: '60 days', completed: 244 }, claims: metric(4, 0.0166), delayed_handling_time: metric(0, 0, { real_value: 47, real_rate: 0.19 }), cancellations: metric(2, 0.008) } }
     await inicio.sync()
 
     // Costos: $3.600 por unidad de la familia, embalaje $1.815 por venta y monotributo $30.400 por mes.
@@ -1171,6 +1174,10 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     const vuelven = inicio.returning('7')
     assert.deepEqual([vuelven.buyers, vuelven.groups.map(([n, list]) => [n, list.map(b => [b.name, b.buys.length, b.gaps])])], [2, [[2, [['Ana Pérez', 2, [3]]]]]])
     assert.match(resumen, /Volvieron a comprarte/)
+    assert.match(resumen, /Reputación: verde/)
+    assert.match(resumen, /Reclamos y devoluciones<\/span><b>4<\/b><small>1,7 % · 60 días<\/small>/)
+    assert.match(resumen, /Despachos demorados<\/span><b>0<\/b><small>0 % · 60 días · 47 en total, sin afectar por la protección/)
+    assert.match(resumen, /Canceladas por vos<\/span><b>2<\/b>/)
     assert.match(resumen, /1 de 2 compradores/)
     assert.match(resumen, /Ana Pérez[\s\S]*3 días/)
     // Filtro propio: sólo cuentan las compras dentro del lapso (la semana del 16/11 tiene una sola de Ana).
