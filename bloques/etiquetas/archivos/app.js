@@ -141,6 +141,10 @@ function start(root) {
     return h('span', { class: 'et-plazo' + (tarde ? ' vencido' : urgente ? '' : ' tranquilo') }, icono(),
       `${r.logistic === 'self_service' ? 'Entregar' : 'Despachar'} ${cuando} antes de las ${hora(r.until)}${tarde ? ' · vencido' : ''}`)
   }
+  function vendida(r) {
+    const d = dia(Date.parse(r.date)), cuando = d === hoy ? 'hoy' : d === dia(Date.now() - 86400000) ? 'ayer' : `el ${fecha(r.date)}`
+    return h('span', { class: 'et-vendida' }, `Vendida ${cuando} a las ${hora(r.date)}`)
+  }
   function ticket(r) {
     const first = r.lines[0] ?? {}
     const unidades = r.lines.reduce((t, l) => t + l.quantity, 0)
@@ -153,6 +157,7 @@ function start(root) {
       first.thumb ? h('img', { class: 'et-foto', src: first.thumb, alt: '', loading: 'lazy' }) : h('span', { class: 'et-foto' }),
       h('span', { class: 'et-cuerpo' },
         h('span', { class: 'et-titulo' }, (first.title || 'Producto') + otros),
+        vendida(r),
         h('span', { class: 'et-meta' }, h('span', { class: 'et-badge ' + clase }, log), h('span', { class: 'et-uds' }, '×' + unidades),
           first.variant ? h('span', {}, first.variant) : null, r.city ? h('span', {}, r.city) : null,
           puede ? null : h('span', { class: 'et-estado' }, ESTADO[r.state] ?? r.state), h('span', { class: 'et-id' }, '#' + r.orders[0])),

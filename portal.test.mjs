@@ -936,6 +936,7 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
       ['901', ['201', '202'], 'imprimir', 2, 40000, 32000, true], ['903', ['203'], 'entregada', 1, 20000, 16000, true], ['904', ['204'], 'entregar', 1, 20000, 16000, true]])
     assert.equal(sold.rows[0].lines[0].thumb, 'https://foto.example/1.jpg')
     assert.equal(sold.rows[0].logistic, 'self_service')
+    assert.equal(sold.rows[0].date, '2026-11-24T10:00:00-03:00', 'la hora de la venta, que se muestra en cada una')
     assert.ok([12, 13].includes(sold.cutoff), 'el corte Flex del día, según la suscripción de la cuenta')
     assert.equal(sold.printer, 'termica', 'la impresora térmica elegida en Mercado Libre')
     const before = shipmentCalls()
