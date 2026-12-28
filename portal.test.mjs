@@ -73,6 +73,7 @@ function fakeMercadoLibre() {
     if (req.headers.authorization !== 'Bearer a' + state.refreshes) return json({}, 401)
     if (state.busy > 0) { state.busy--; return json({ error: 'too_many_requests' }, 429) }
     if (url.pathname === '/users/me') return json({ id: 7, nickname: 'MASTERPET' })
+    if (url.pathname === '/users/7') return json({ id: 7, seller_reputation: { level_id: '5_green' } })
     if (url.pathname === '/users/7/items/search') {
       assert.equal(url.searchParams.get('search_type'), 'scan')
       return json(url.searchParams.get('scroll_id') ? { results: [] }
@@ -1171,6 +1172,13 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     const vuelven = inicio.returning('7')
     assert.deepEqual([vuelven.buyers, vuelven.groups.map(([n, list]) => [n, list.map(b => [b.name, b.buys.length, b.gaps])])], [2, [[2, [['Ana Pérez', 2, [3]]]]]])
     assert.match(resumen, /Volvieron a comprarte/)
+    // Consulta directa a Mercado Libre: la respuesta tal cual; nada fuera de la lista (las etiquetas se marcan impresas al leerlas).
+    const consulta = (ruta, cuenta = '7') => panel('/panel/inicio/consulta?' + new URLSearchParams({ cuenta, ruta }))
+    assert.deepEqual(await (await consulta('/users/7')).json(), { id: 7, seller_reputation: { level_id: '5_green' } })
+    assert.equal((await (await consulta('/orders/search?seller=7&order.status=cancelled')).json()).paging.total, 4)
+    for (const ruta of ['', '/shipment_labels?shipment_ids=1', '@otro.example/users/7', '//otro.example/users/7', '/users/7/../../oauth/token', '/oauth/token', '/orders/1/../../users/me'])
+      assert.equal((await consulta(ruta)).status, 400, ruta)
+    assert.equal((await fetch(base + '/panel/inicio/consulta?cuenta=7&ruta=/users/7')).status, 401)
     assert.match(resumen, /1 de 2 compradores/)
     assert.match(resumen, /Ana Pérez[\s\S]*3 días/)
     // Filtro propio: sólo cuentan las compras dentro del lapso (la semana del 16/11 tiene una sola de Ana).

@@ -341,11 +341,20 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
 </section>`
   }
 
+  // Consulta directa a Mercado Libre con la cuenta conectada: sólo lectura y sólo reputación, ventas, envíos y reclamos.
+  const READABLE = /^\/(users\/\d+|orders\/(search|\d+)|shipments\/\d+(\/[a-z_]+)?|post-purchase\/v1\/claims\/(search|\d+(\/[a-z-]+)?))(\?[\w=&.:,%+-]*)?$/
+
   // ---- Formularios
   async function route({ method, path, form: f, params, account }) {
     if (method === 'GET' && path === '/panel/inicio/compradores.csv') {
       const id = account()
       return { body: buyersCsv(id, returningWindow(params)), type: 'text/csv; charset=utf-8', headers: { 'Content-Disposition': `attachment; filename="compradores-${id}-${ymdAR(now())}.csv"` } }
+    }
+    if (method === 'GET' && path === '/panel/inicio/consulta') {
+      const what = params.get('ruta') ?? ''
+      if (!READABLE.test(what)) throw Object.assign(new Error('Esa consulta no está permitida'), { status: 400 })
+      const data = await ml(account(), what).catch(e => { throw Object.assign(e, { status: e.http ?? 502 }) })
+      return { body: JSON.stringify(data), type: 'application/json; charset=utf-8' }
     }
     if (method !== 'POST') return null
     switch (path) {
