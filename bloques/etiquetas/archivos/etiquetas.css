@@ -1,5 +1,5 @@
 /* Ventas y etiquetas: los colores del panel y un material de rótulo. Sin animaciones (pedido del dueño). */
-#etiquetas{--rotulo:#fffaf0;--flex:#1f5c8a;--sombra:0 1px 0 rgba(255,255,255,.7) inset,0 1px 2px rgba(60,40,20,.08),0 8px 24px -12px rgba(60,40,20,.22);padding-bottom:96px}
+#etiquetas{--rotulo:#fffaf0;--flex:#1f5c8a;--sombra:0 1px 0 rgba(255,255,255,.7) inset,0 1px 2px rgba(60,40,20,.08),0 8px 24px -12px rgba(60,40,20,.22);padding-bottom:200px}
 @media (prefers-color-scheme:dark){#etiquetas{--rotulo:#2b2621;--flex:#8cc0ea;--sombra:0 1px 2px rgba(0,0,0,.4)}}
 #etiquetas [hidden]{display:none!important}
 .num{font-variant-numeric:tabular-nums}
@@ -90,6 +90,8 @@
 .et-boton:hover:not(:disabled){filter:brightness(1.08)}
 .et-boton:active:not(:disabled){transform:scale(.97)}
 .et-sec{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--linea);background:linear-gradient(var(--papel),color-mix(in srgb,var(--linea) 30%,var(--papel)));color:var(--tinta);font:600 14px system-ui;cursor:pointer}
+.et-final{display:flex;flex-direction:column;gap:8px}
+.et-whatsapp{background:#1d7f45;border-color:#17683a;color:#fff}
 .et-boton:disabled,.et-sec:disabled{opacity:.45;cursor:default;box-shadow:none}
 .et-chip:focus-visible,.et-formato button:focus-visible,.et-boton:focus-visible,.et-sec:focus-visible,.et-link:focus-visible{outline:2px solid var(--acento);outline-offset:2px}
 #et-impresion{display:none}
@@ -102,8 +104,8 @@
   .et-contador{width:100%;margin:0}.et-sep{display:none}
   .et-dock{left:0;padding:10px 16px calc(10px + env(safe-area-inset-bottom))}
   .et-formato{width:100%}.et-formato button{flex:1;justify-content:center;padding:0 6px;font-size:13px}
-  .et-empuje,.et-largo{display:none}.et-boton{flex:1}
-  #etiquetas{padding-bottom:240px}
+  .et-empuje,.et-largo{display:none}.et-boton{flex:1}.et-final{flex:1 1 100%}
+  #etiquetas{padding-bottom:330px}
 }
 
 /* Impresión: sólo las páginas armadas; la medida del papel la pone la sección según el formato elegido. */

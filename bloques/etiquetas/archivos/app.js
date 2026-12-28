@@ -49,8 +49,9 @@ function start(root) {
   const variante = h('label', { class: 'et-variante' }, 'Por hoja ', porHoja)
   const productos = h('label', { class: 'et-variante' }, h('input', { type: 'checkbox', checked: true, onchange: e => { s.productos = e.target.checked } }), 'Con el detalle de productos')
   const reduccion = h('small', { class: 'et-reduccion' })
-  const descargar = h('button', { class: 'et-sec', onclick: () => run(false) }, 'Descargar')
-  const imprimir = h('button', { class: 'et-boton', onclick: () => s.listo && !s.selected.size ? abrir() : run(true) })
+  const descargar = h('button', { class: 'et-sec', onclick: () => run('descargar') }, 'Descargar')
+  const imprimir = h('button', { class: 'et-boton', onclick: () => IPHONE && s.listo && !s.selected.size ? abrir() : run('imprimir') })
+  const whatsapp = h('button', { class: 'et-sec et-whatsapp', onclick: () => s.listo && !s.selected.size ? abrir() : run('whatsapp') })
   const todas = h('button', { class: 'et-link', onclick: () => { const elegibles = visibles().filter(elegible).map(r => r.shipment)
     s.selected = new Set(elegibles.every(id => s.selected.has(id)) ? [] : elegibles); draw() } })
 
@@ -60,7 +61,7 @@ function start(root) {
     aviso,
     h('div', { class: 'et-acciones' }, todas),
     lista,
-    h('div', { class: 'et-dock' }, h('div', { class: 'et-dock-fila' }, formatos, variante, productos, reduccion, h('span', { class: 'et-empuje' }), descargar, imprimir)))
+    h('div', { class: 'et-dock' }, h('div', { class: 'et-dock-fila' }, formatos, variante, productos, reduccion, h('span', { class: 'et-empuje' }), descargar, h('div', { class: 'et-final' }, whatsapp, imprimir))))
 
   const elegible = r => r.state === 'imprimir' || r.state === 'entregar'
   // Las entregadas no se listan (pedido del dueño); sí suman en el resumen del período.
@@ -69,7 +70,7 @@ function start(root) {
   function setRange(a, b) {
     if (!a || !b) return
     if (a > b) [a, b] = [b, a]
-    s.desde = a; s.hasta = b; s.selected.clear(); load()
+    s.desde = a; s.hasta = b; s.selected.clear(); s.listo = null; load()
   }
 
   // ---- Dibujo
@@ -108,11 +109,14 @@ function start(root) {
     const hojas = s.formato === 'a4' ? Math.ceil(n / s.porHoja) : n
     const listo = s.listo && !s.selected.size
     descargar.disabled = !n || !!s.busy
-    imprimir.disabled = descargar.disabled && !listo
+    imprimir.disabled = descargar.disabled && !(IPHONE && listo)
+    whatsapp.disabled = descargar.disabled && !listo
+    whatsapp.hidden = s.formato === 'zpl'
+    whatsapp.textContent = listo ? 'Abrir y elegir WhatsApp' : 'Compartir por WhatsApp'
     imprimir.hidden = s.formato === 'zpl'
     descargar.className = s.formato === 'zpl' ? 'et-boton' : 'et-sec'
     descargar.textContent = s.formato === 'zpl' ? (n ? `Descargar ${plural(n, 'etiqueta', 'etiquetas')} ZPL` : 'Elegí ventas') : 'Descargar PDF'
-    imprimir.textContent = listo ? 'Abrir para imprimir' : !n ? 'Elegí ventas' : `Imprimir ${plural(n, 'etiqueta', 'etiquetas')}${s.formato === 'a4' ? ` · ${plural(hojas, 'hoja', 'hojas')}` : ''}`
+    imprimir.textContent = IPHONE && listo ? 'Abrir para imprimir' : !n ? 'Elegí ventas' : `Imprimir ${plural(n, 'etiqueta', 'etiquetas')}${s.formato === 'a4' ? ` · ${plural(hojas, 'hoja', 'hojas')}` : ''}`
   }
 
   // Cabecera: el próximo corte de hoy y el resumen del período.
@@ -186,10 +190,10 @@ function start(root) {
   }
 
   // Trae las etiquetas de las elegidas y las imprime o las descarga en el formato elegido.
-  async function run(print) {
+  async function run(destino) {
     const ids = visibles().filter(r => s.selected.has(r.shipment)).map(r => r.shipment)
     if (!ids.length) return
-    s.busy = `Trayendo ${plural(ids.length, 'etiqueta', 'etiquetas')} de Mercado Libre…`; s.error = ''; draw()
+    s.busy = `Trayendo ${plural(ids.length, 'etiqueta', 'etiquetas')} de Mercado Libre…`; s.error = ''; s.listo = null; draw()
     try {
       const body = new URLSearchParams([['cuenta', account], ['formato', s.formato === 'zpl' ? 'zpl' : 'pdf'], ...ids.map(id => ['envio', id])])
       const r = await fetch('/panel/etiquetas/pdf', { method: 'POST', body })
@@ -204,16 +208,18 @@ function start(root) {
         const termica = s.formato === 'termica'
         const { bytes: pdf } = await compose(found, s.porHoja, { includeProducts: s.productos, thermal: termica })
         const archivo = new File([pdf], `etiquetas-${dia(Date.now())}.pdf`, { type: 'application/pdf' })
-        if (!print) save(archivo, archivo.name)
-        else if (IPHONE && navigator.canShare?.({ files: [archivo] })) s.listo = archivo
-        else await printPdf(pdf, termica)
+        const comparte = navigator.canShare?.({ files: [archivo] })
+        if (comparte && (destino === 'whatsapp' || (destino === 'imprimir' && IPHONE))) s.listo = archivo
+        else if (destino === 'imprimir') await printPdf(pdf, termica)
+        else save(archivo, archivo.name) // sin menú de compartir, el PDF se baja y se adjunta a mano
       }
       s.busy = ''; s.selected.clear(); load()
     } catch (e) { s.busy = ''; s.error = 'No se pudieron traer las etiquetas: ' + e.message; draw() }
   }
-  // En iPhone, Safari encoge la página al imprimirla: se le pasa el PDF, que sale a tamaño real. Sólo deja hacerlo con un toque.
+  // El menú de compartir del teléfono, con el PDF: para WhatsApp y, en iPhone, para imprimir (Safari encoge las páginas web).
+  // Sólo se abre con un toque. El PDF queda a mano hasta elegir otras ventas, por si hay que repetir.
   async function abrir() {
-    try { await navigator.share({ files: [s.listo] }); s.listo = null; draw() }
+    try { await navigator.share({ files: [s.listo] }) }
     catch (e) { if (e.name !== 'AbortError') save(s.listo, s.listo.name) }
   }
   function save(blob, name) {
