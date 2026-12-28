@@ -20,7 +20,7 @@ const hora = iso => new Date(iso).toLocaleTimeString('es-AR', { timeZone: 'Ameri
 const fecha = iso => new Date(iso).toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', weekday: 'long', day: 'numeric', month: 'numeric' })
 const faltan = ms => { const m = Math.max(0, Math.round(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min` }
 const LOGISTICA = { self_service: ['Flex', 'flex'], cross_docking: ['Colecta', 'colecta'], xd_drop_off: ['Places', 'colecta'], drop_off: ['Correo', 'colecta'], fulfillment: ['Full', 'colecta'] }
-const ESTADO = { imprimir: 'Para imprimir', entregar: 'Impresa', shipped: 'En camino', entregada: 'Entregada', delivered: 'Entregada', cancelled: 'Cancelada',
+const ESTADO = { imprimir: 'Para imprimir', entregar: 'Impresa', shipped: 'En camino', cancelled: 'Cancelada',
   not_delivered: 'No entregada', pending: 'Pendiente', handling: 'En preparación', 'sin-envio': 'Sin envío', desconocido: 'Sin datos del envío' }
 const plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`
 const icono = () => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 16 16'); s.setAttribute('aria-hidden', 'true')
@@ -62,7 +62,9 @@ function start(root) {
     h('div', { class: 'et-dock' }, h('div', { class: 'et-dock-fila' }, formatos, variante, productos, reduccion, h('span', { class: 'et-empuje' }), descargar, imprimir)))
 
   const elegible = r => r.state === 'imprimir' || r.state === 'entregar'
-  const visibles = () => s.rows.filter(r => s.estado === 'todas' || r.state === s.estado)
+  // Las entregadas no se listan (pedido del dueño); sí suman en el resumen del período.
+  const sinEntregar = () => s.rows.filter(r => r.state !== 'entregada' && r.state !== 'delivered')
+  const visibles = () => sinEntregar().filter(r => s.estado === 'todas' || r.state === s.estado)
   function setRange(a, b) {
     if (!a || !b) return
     if (a > b) [a, b] = [b, a]
@@ -77,7 +79,7 @@ function start(root) {
     const ayer = dia(Date.now() - 86400000), semana = dia(Date.now() - 6 * 86400000)
     rangos.replaceChildren(...[['Hoy', hoy, hoy], ['Ayer', ayer, ayer], ['7 días', semana, hoy]].map(([t, a, b]) =>
       h('button', { class: 'et-chip', 'aria-pressed': String(s.desde === a && s.hasta === b), onclick: () => setRange(a, b) }, t)))
-    const cuenta = k => k === 'todas' ? s.rows.length : s.rows.filter(r => r.state === k).length
+    const cuenta = k => k === 'todas' ? sinEntregar().length : s.rows.filter(r => r.state === k).length
     estados.replaceChildren(...[['imprimir', 'Para imprimir'], ['entregar', 'Para entregar'], ['todas', 'Todas']].map(([k, t]) =>
       h('button', { class: 'et-chip', 'aria-pressed': String(s.estado === k), onclick: () => { s.estado = k; draw() } }, t, h('span', { class: 'et-n' }, String(cuenta(k))))))
 
@@ -89,7 +91,7 @@ function start(root) {
     todas.hidden = !elegibles.length
     todas.textContent = elegibles.every(r => s.selected.has(r.shipment)) ? 'Quitar la selección' : `Elegir ${plural(elegibles.length, 'etiqueta', 'etiquetas')} para imprimir`
     lista.replaceChildren(...(s.loading ? [h('p', { class: 'et-vacio' }, 'Buscando ventas en Mercado Libre…')]
-      : rows.length ? rows.map(ticket) : [h('p', { class: 'et-vacio' }, s.estado === 'imprimir' ? 'No hay etiquetas para imprimir en este período.' : 'No hay ventas en este período.')]),
+      : rows.length ? rows.map(ticket) : [h('p', { class: 'et-vacio' }, s.estado === 'imprimir' ? 'No hay etiquetas para imprimir en este período.' : 'No hay ventas sin entregar en este período.')]),
       ...(s.more ? [h('p', { class: 'et-chico' }, 'Se muestran las 500 ventas más recientes del período.')] : []))
 
     formatos.replaceChildren(...[['a4', 'Hoja A4', ''], ['termica', 'Térmica', ' 10 × 15'], ['zpl', 'Zebra', ' (ZPL)']].map(([k, t, extra]) =>
