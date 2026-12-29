@@ -94,15 +94,18 @@ export default function etiquetas(ctx) {
     return { value: Math.round(value), estimated }
   }
 
-  // Ventas pagadas del período, una fila por envío (un carrito = una etiqueta). Hasta 500 ventas y 31 días.
+  // Ventas pagadas, una fila por envío (un carrito = una etiqueta): las de un período de hasta 31 días o, sin fechas,
+  // las pendientes: las que tienen la etiqueta lista y no se despacharon, sin importar cuándo se vendieron. Hasta 500 ventas.
   async function sales(account, from, to) {
-    if (![from, to].every(d => /^\d{4}-\d{2}-\d{2}$/.test(d)) || startOf(to) < startOf(from)) fail('Elegí un rango de fechas válido')
-    if (startOf(to) - startOf(from) > 30 * 86400000) fail('Elegí un rango de hasta 31 días')
+    const pending = !from
+    if (!pending && ![from, to].every(d => /^\d{4}-\d{2}-\d{2}$/.test(d)) || startOf(to) < startOf(from)) fail('Elegí un rango de fechas válido')
+    if (!pending && startOf(to) - startOf(from) > 30 * 86400000) fail('Elegí un rango de hasta 31 días')
+    const filter = pending ? { 'shipping.status': 'ready_to_ship' }
+      : { 'order.date_created.from': new Date(startOf(from)).toISOString(), 'order.date_created.to': new Date(startOf(to) + 86400000 - 1).toISOString() }
     const orders = []
     let total = 0
     for (let offset = 0; offset < 500; offset += 50) {
-      const page = await ml(account, `/orders/search?${new URLSearchParams({ seller: account, 'order.status': 'paid', sort: 'date_desc', limit: '50', offset: String(offset),
-        'order.date_created.from': new Date(startOf(from)).toISOString(), 'order.date_created.to': new Date(startOf(to) + 86400000 - 1).toISOString() })}`)
+      const page = await ml(account, `/orders/search?${new URLSearchParams({ seller: account, 'order.status': 'paid', sort: 'date_desc', limit: '50', offset: String(offset), ...filter })}`)
       orders.push(...(page?.results ?? []))
       total = page?.paging?.total ?? 0
       if (offset + 50 >= total) break
@@ -128,6 +131,7 @@ export default function etiquetas(ctx) {
       const s = g.shipment && !g.delivered ? await shipment(account, g.shipment).catch(() => null) : null
       const state = !g.shipment ? 'sin-envio' : g.delivered ? 'entregada' : !s ? 'desconocido'
         : printable(s) ? (s.substatus === 'printed' ? 'entregar' : 'imprimir') : s.status
+      if (pending && !['imprimir', 'entregar', 'desconocido'].includes(state)) continue
       const { value, estimated } = net(account, g.orders)
       rows.push({
         shipment: g.shipment, orders: g.orders.map(o => String(o.id)), date: g.date, state,
@@ -177,7 +181,7 @@ ${account ? `<div id="etiquetas" data-cuenta="${account}"><p class="caja">Cargan
       }
       if (method === 'GET' && path === '/panel/etiquetas/ventas') {
         const today = day(now())
-        const data = await sales(mine(account), params.get('desde') || today, params.get('hasta') || today).catch(asData)
+        const data = await (params.get('pendientes') ? sales(mine(account)) : sales(mine(account), params.get('desde') || today, params.get('hasta') || today)).catch(asData)
         return { body: JSON.stringify(data), type: 'application/json; charset=utf-8' }
       }
       // Las etiquetas de los envíos elegidos (POST: Mercado Libre los marca como impresos).

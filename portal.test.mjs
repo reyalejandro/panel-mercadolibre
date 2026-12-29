@@ -133,7 +133,14 @@ function fakeMercadoLibre() {
     const order = /^\/orders\/(\d+)$/.exec(url.pathname)?.[1]
     if (order) return state.orders[order] ? json(state.orders[order]) : json({}, 404)
     // onSearch: una venta que entra justo después de que la ronda leyó las órdenes.
-    if (url.pathname === '/orders/search') { const r = { results: state.search.map(id => state.orders[id]), paging: { total: state.search.length } }; state.onSearch?.(); return json(r) }
+    // Con shipping.status o fecha de compra filtra, como Mercado Libre.
+    if (url.pathname === '/orders/search') {
+      const status = url.searchParams.get('shipping.status'), from = url.searchParams.get('order.date_created.from')
+      const results = state.search.map(id => state.orders[id]).filter(o => (!status || (state.shipments[o.shipping?.id] ?? 'ready_to_ship') === status) &&
+        (!from || !o.date_created || Date.parse(o.date_created) >= Date.parse(from)))
+      state.onSearch?.()
+      return json({ results, paging: { total: results.length } })
+    }
     const shipment = /^\/shipments\/(\d+)$/.exec(url.pathname)?.[1]
     if (shipment) state.shipmentCalls = (state.shipmentCalls ?? 0) + 1
     if (shipment && state.shipments[shipment] === 404) return json({ message: 'not_found' }, 404)
@@ -946,6 +953,16 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
     assert.match(await (await panel('/panel/etiquetas/ventas?cuenta=7&desde=2026-10-01&hasta=2026-11-24')).text(), /hasta 31 días/)
     assert.match(await (await panel('/panel/etiquetas/ventas?cuenta=7&desde=ayer&hasta=hoy')).text(), /rango de fechas válido/)
     assert.equal((await panel('/panel/etiquetas/ventas?cuenta=8')).status, 404)
+    // Pendientes: todo lo que falta despachar, sin importar qué día se vendió; lo que ya salió no aparece.
+    Object.assign(ml.orders, { 205: { ...paid(205, 905), date_created: '2026-11-20T23:30:00-03:00' }, 206: paid(206, 906), 207: paid(207, 907) })
+    ml.search = [201, 202, 203, 204, 205, 206, 207]
+    ml.shipments[906] = 'shipped'
+    ml.substatus[907] = 'dropped_off'
+    const states = async query => (await (await panel('/panel/etiquetas/ventas?cuenta=7&' + query)).json()).rows.map(r => [r.shipment, r.state])
+    assert.ok(!(await states('desde=2026-11-24&hasta=2026-11-24')).some(([id]) => id === '905'), 'por día, la venta de otra noche no está')
+    assert.deepEqual(await states('pendientes=1'), [['901', 'imprimir'], ['904', 'entregar'], ['905', 'imprimir']])
+    // Stock dinámico muestra las mismas etiquetas, en versión resumida.
+    assert.match(await (await panel('/panel/stock?cuenta=7')).text(), /<div id="etiquetas" data-cuenta="7" data-resumen>/)
     // Archivos del navegador: comprimidos, con su tipo, y nada fuera de la carpeta.
     const script = await fetch(base + '/panel/etiquetas/archivos/app.js', { headers: { Authorization: authz, 'Accept-Encoding': 'gzip' } })
     assert.equal(script.status, 200)

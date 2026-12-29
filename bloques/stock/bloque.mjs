@@ -25,6 +25,7 @@ export default function stock(ctx) {
     UPDATE OR IGNORE sales SET group_id=-group_id WHERE group_id>0 AND returned<>1 AND group_id NOT IN (SELECT id FROM groups);
   `)
   const q = sql => db.prepare(sql)
+  const version = 'v' + now().toString(36) // los archivos de Etiquetas se renuevan en cada reinicio
   // Id fijo de cada familia: viaja en las copias y en sus ventas, así restaurar reenlaza aunque se haya renombrado.
   if (!q("SELECT 1 FROM pragma_table_info('groups') WHERE name='uid'").get()) db.exec(`
     ALTER TABLE groups ADD COLUMN uid TEXT NOT NULL DEFAULT '';
@@ -698,7 +699,9 @@ export default function stock(ctx) {
 
     return `<style>${CSS}</style><h1>Stock dinámico</h1><p style="color:var(--suave)">Cada venta de Mercado Libre baja el stock de su familia. El padre muestra el stock; cada hijo ×N muestra stock ÷ N.</p>
 ${board}
-${shown ? `<details class="bloque" id="cantidades" open><summary><h2>Cantidades de ${esc(shown.name)}</h2></summary>${summary(shown) || '<p class="caja">Todavía no hay familias: armalas con el buscador.</p>'}</details>
+${shown ? `<details class="bloque" id="para-imprimir" open><summary><h2>Etiquetas para imprimir</h2></summary><link rel="stylesheet" href="/panel/etiquetas/archivos/${version}/etiquetas.css">
+  <div id="etiquetas" data-cuenta="${esc(shown.id)}" data-resumen><p class="caja">Cargando…</p></div><script type="module" src="/panel/etiquetas/archivos/${version}/app.js"></script></details>
+  <details class="bloque" id="cantidades" open><summary><h2>Cantidades de ${esc(shown.name)}</h2></summary>${summary(shown) || '<p class="caja">Todavía no hay familias: armalas con el buscador.</p>'}</details>
   <details class="bloque" id="buscar" open><summary><h2>Buscar publicaciones</h2></summary>${finder(shown)}</details>
   <details class="bloque" id="familias" open><summary><h2>Familias de ${esc(shown.name)}</h2></summary><p><a class="boton" href="/panel/stock/exportar?cuenta=${esc(shown.id)}" download>⤓ Exportar familias</a></p>${groups.map(family).join('')}
   <details class="caja" id="copias"><summary>Copias automáticas (antes de cada cambio que borra o pisa)</summary>

@@ -10,6 +10,7 @@ Cada venta de Mercado Libre baja el stock de su familia de publicaciones. El pad
   - Sin reclamo, cuando el envío figura devuelto.
   - También se pueden sumar a mano con «Ya la recibí».
 - **Página:**
+  - etiquetas para imprimir: las pendientes de la cuenta, de cualquier día (la lista de Ventas y etiquetas, resumida);
   - cantidades con «para todas»;
   - buscador con foto;
   - familias, que se pueden renombrar;

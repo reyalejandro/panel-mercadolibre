@@ -1,5 +1,6 @@
 // Ventas y etiquetas: el corte del día, las ventas del período como en Mercado Libre y la impresión de las elegidas
 // en hoja A4 (1 a 20 por hoja), térmica 10 × 15 o Zebra (ZPL). Sin animaciones (pedido del dueño).
+// Con data-resumen (Stock dinámico) muestra sólo las pendientes, sin cabecera ni períodos.
 import { extract, compose, plan, render } from './pdf.mjs'
 
 const LABEL = { width: 283.46, height: 425.2 } // 10 × 15 cm: medida de Mercado Envíos, para calcular antes de traerlas
@@ -29,8 +30,9 @@ const icono = () => { const s = document.createElementNS('http://www.w3.org/2000
 
 function start(root) {
   const account = root.dataset.cuenta
+  const resumen = 'resumen' in root.dataset
   const hoy = dia(Date.now())
-  const s = { desde: hoy, hasta: hoy, estado: 'imprimir', rows: [], selected: new Set(), cutoff: null, formato: '', porHoja: 3, productos: true,
+  const s = { pendientes: true, desde: hoy, hasta: hoy, estado: 'imprimir', rows: [], selected: new Set(), cutoff: null, formato: '', porHoja: 3, productos: true,
     busy: '', error: '', loading: true, more: false, listo: null }
 
   // ---- Estructura fija
@@ -55,20 +57,23 @@ function start(root) {
   const todas = h('button', { class: 'et-link', onclick: () => { const elegibles = visibles().filter(elegible).map(r => r.shipment)
     s.selected = new Set(elegibles.every(id => s.selected.has(id)) ? [] : elegibles); draw() } })
 
+  const dock = h('div', { class: 'et-dock' }, h('div', { class: 'et-dock-fila' }, formatos, variante, productos, reduccion, h('span', { class: 'et-empuje' }), descargar, h('div', { class: 'et-final' }, whatsapp, imprimir)))
   root.replaceChildren(
-    h('div', { class: 'et-cabeza', role: 'region', 'aria-label': 'Resumen' }, corte, kpis),
-    h('div', { class: 'et-filtros' }, rangos, h('span', { class: 'et-rango' }, 'Del ', desde, ' al ', hasta), h('span', { class: 'et-sep' }), estados, contador),
+    h('div', { class: 'et-cabeza', role: 'region', 'aria-label': 'Resumen', hidden: resumen }, corte, kpis),
+    h('div', { class: 'et-filtros' }, ...(resumen ? [] : [rangos, h('span', { class: 'et-rango' }, 'Del ', desde, ' al ', hasta), h('span', { class: 'et-sep' })]), estados, contador),
     aviso,
     h('div', { class: 'et-acciones' }, todas),
     lista,
-    h('div', { class: 'et-dock' }, h('div', { class: 'et-dock-fila' }, formatos, variante, productos, reduccion, h('span', { class: 'et-empuje' }), descargar, h('div', { class: 'et-final' }, whatsapp, imprimir))))
+    dock)
 
   const elegible = r => r.state === 'imprimir' || r.state === 'entregar'
   // Las entregadas no se listan (pedido del dueño); sí suman en el resumen del período.
   const sinEntregar = () => s.rows.filter(r => r.state !== 'entregada' && r.state !== 'delivered')
   const visibles = () => sinEntregar().filter(r => s.estado === 'todas' || r.state === s.estado)
+  function setPendientes() { s.pendientes = true; s.selected.clear(); s.listo = null; load() }
   function setRange(a, b) {
     if (!a || !b) return
+    s.pendientes = false
     if (a > b) [a, b] = [b, a]
     s.desde = a; s.hasta = b; s.selected.clear(); s.listo = null; load()
   }
@@ -77,10 +82,10 @@ function start(root) {
   function draw() {
     aviso.textContent = s.error || s.busy
     aviso.className = 'et-aviso' + (s.error ? ' error' : s.busy ? ' ocupado' : '')
-    desde.value = s.desde; hasta.value = s.hasta
+    desde.value = s.pendientes ? '' : s.desde; hasta.value = s.pendientes ? '' : s.hasta
     const ayer = dia(Date.now() - 86400000), semana = dia(Date.now() - 6 * 86400000)
-    rangos.replaceChildren(...[['Hoy', hoy, hoy], ['Ayer', ayer, ayer], ['7 días', semana, hoy]].map(([t, a, b]) =>
-      h('button', { class: 'et-chip', 'aria-pressed': String(s.desde === a && s.hasta === b), onclick: () => setRange(a, b) }, t)))
+    rangos.replaceChildren(h('button', { class: 'et-chip', 'aria-pressed': String(s.pendientes), onclick: setPendientes }, 'Pendientes'), ...[['Hoy', hoy, hoy], ['Ayer', ayer, ayer], ['7 días', semana, hoy]].map(([t, a, b]) =>
+      h('button', { class: 'et-chip', 'aria-pressed': String(!s.pendientes && s.desde === a && s.hasta === b), onclick: () => setRange(a, b) }, t)))
     const cuenta = k => k === 'todas' ? sinEntregar().length : s.rows.filter(r => r.state === k).length
     estados.replaceChildren(...[['imprimir', 'Para imprimir'], ['entregar', 'Para entregar'], ['todas', 'Todas']].map(([k, t]) =>
       h('button', { class: 'et-chip', 'aria-pressed': String(s.estado === k), onclick: () => { s.estado = k; draw() } }, t, h('span', { class: 'et-n' }, String(cuenta(k))))))
@@ -93,7 +98,9 @@ function start(root) {
     todas.hidden = !elegibles.length
     todas.textContent = elegibles.every(r => s.selected.has(r.shipment)) ? 'Quitar la selección' : `Elegir ${plural(elegibles.length, 'etiqueta', 'etiquetas')} para imprimir`
     lista.replaceChildren(...(s.loading ? [h('p', { class: 'et-vacio' }, 'Buscando ventas en Mercado Libre…')]
-      : rows.length ? rows.map(ticket) : [h('p', { class: 'et-vacio' }, s.estado === 'imprimir' ? 'No hay etiquetas para imprimir en este período.' : 'No hay ventas sin entregar en este período.')]),
+      : rows.length ? rows.map(ticket) : [h('p', { class: 'et-vacio' }, s.estado !== 'imprimir' ? 'No hay ventas sin entregar' + (s.pendientes ? '.' : ' en este período.')
+        : cuenta('entregar') ? `No queda ninguna sin imprimir. En «Para entregar» hay ${plural(cuenta('entregar'), 'ya impresa', 'ya impresas')}, por si hay que repetirla.`
+          : 'No hay etiquetas para imprimir' + (s.pendientes ? '.' : ' en este período.'))]),
       ...(s.more ? [h('p', { class: 'et-chico' }, 'Se muestran las 500 ventas más recientes del período.')] : []))
 
     formatos.replaceChildren(...[['a4', 'Hoja A4', ''], ['termica', 'Térmica', ' 10 × 15'], ['zpl', 'Zebra', ' (ZPL)']].map(([k, t, extra]) =>
@@ -108,6 +115,7 @@ function start(root) {
     const n = elegidas.length
     const hojas = s.formato === 'a4' ? Math.ceil(n / s.porHoja) : n
     const listo = s.listo && !s.selected.size
+    dock.hidden = resumen && !n && !listo // en Stock la barra aparece recién al elegir
     descargar.disabled = !n || !!s.busy
     imprimir.disabled = descargar.disabled && !(IPHONE && listo)
     whatsapp.disabled = descargar.disabled && !listo
@@ -136,7 +144,7 @@ function start(root) {
     const unidades = s.rows.reduce((t, r) => t + r.lines.reduce((u, l) => u + l.quantity, 0), 0)
     const vendido = s.rows.reduce((t, r) => t + r.price, 0), neto = s.rows.reduce((t, r) => t + r.net, 0)
     const flexes = s.rows.filter(r => r.logistic === 'self_service').length
-    const periodo = s.desde === s.hasta ? (s.desde === hoy ? 'de hoy' : `del ${s.desde.split('-').reverse().join('/')}`) : 'del período'
+    const periodo = s.pendientes ? 'pendientes' : s.desde === s.hasta ? (s.desde === hoy ? 'de hoy' : `del ${s.desde.split('-').reverse().join('/')}`) : 'del período'
     kpis.replaceChildren(
       h('div', { class: 'et-kpi' }, h('small', {}, `Ventas ${periodo}`), h('b', { class: 'num' }, String(ventas)), h('span', {}, `${flexes} Flex · ${s.rows.length - flexes} otras`)),
       h('div', { class: 'et-kpi' }, h('small', {}, 'Unidades'), h('b', { class: 'num' }, String(unidades)), h('span', {}, plural(s.rows.filter(r => r.state === 'imprimir').length, 'sin imprimir', 'sin imprimir'))),
@@ -179,7 +187,7 @@ function start(root) {
   async function load() {
     s.loading = true; s.error = ''; draw()
     try {
-      const r = await fetch(`/panel/etiquetas/ventas?${new URLSearchParams({ cuenta: account, desde: s.desde, hasta: s.hasta })}`)
+      const r = await fetch(`/panel/etiquetas/ventas?${new URLSearchParams({ cuenta: account, ...(s.pendientes ? { pendientes: 1 } : { desde: s.desde, hasta: s.hasta }) })}`)
       if (!r.ok) throw Error(await r.text())
       const data = await r.json()
       s.rows = data.rows; s.more = data.more; s.cutoff = data.cutoff
