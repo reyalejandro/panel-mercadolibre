@@ -26,6 +26,9 @@ export default function inicio(ctx) {
     if (!q("SELECT 1 FROM pragma_table_info('ventas_economia') WHERE name=?").get(column)) db.exec(`ALTER TABLE ventas_economia ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`)
   }
   const has = table => !!q("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)
+  // Paños que trae una unidad de la familia: con eso, su costo sale del costo por paño.
+  if (!q("SELECT 1 FROM pragma_table_info('costo_familia') WHERE name='pads'").get()) db.exec('ALTER TABLE costo_familia ADD COLUMN pads INTEGER NOT NULL DEFAULT 0')
+  const padCost = () => Number(setting('costo_pano', 0))
   const cents = v => Math.round((Number(v) || 0) * 100)
   const money = c => (c < 0 ? '−$' : '$') + Math.abs(Math.round(c / 100)).toLocaleString('es-AR')
   const pct = (a, b) => b ? `${(a / b * 100).toLocaleString('es-AR', { maximumFractionDigits: 1 })} %` : '—'
@@ -409,11 +412,20 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
           for (const [k, v] of f) {
             const id = /^familia_(\d+)$/.exec(k)?.[1]
             if (!id) continue
-            if (String(v).trim() === '') q('DELETE FROM costo_familia WHERE group_id=?').run(Number(id))
-            else q('INSERT INTO costo_familia VALUES(?,?) ON CONFLICT(group_id) DO UPDATE SET unit_cost=excluded.unit_cost').run(Number(id), amountOf(v))
+            const pads = Math.min(1000, Math.floor(Number(f.get('panos_' + id)) || 0))
+            if (pads < 1 && String(v).trim() === '') q('DELETE FROM costo_familia WHERE group_id=?').run(Number(id))
+            else q('INSERT INTO costo_familia(group_id, unit_cost, pads) VALUES(?,?,?) ON CONFLICT(group_id) DO UPDATE SET unit_cost=excluded.unit_cost, pads=excluded.pads')
+              .run(Number(id), pads > 0 ? pads * padCost() : amountOf(v), Math.max(0, pads))
           }
         })
         return { location: `/panel/inicio?ver=costos&ok=${encodeURIComponent('Costos guardados')}${f.get('cuenta') ? '&cuenta=' + encodeURIComponent(f.get('cuenta')) : ''}` }
+      }
+      case '/panel/inicio/pano': {
+        const value = amountOf(f.get('costo_pano'))
+        tx(() => { save('costo_pano', value); q('UPDATE costo_familia SET unit_cost=pads*? WHERE pads>0').run(value) })
+        const back = new URLSearchParams({ ver: 'paquetes', ok: 'Costo por paño guardado' })
+        for (const k of ['cuenta', 'periodo', 'desde', 'hasta', 'agrupar']) if (f.get(k)) back.set(k, f.get(k))
+        return { location: '/panel/inicio?' + back }
       }
       case '/panel/inicio/envios': {
         const t = {}
@@ -455,6 +467,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
       u.set('cuenta', shown.id)
       return '/panel/inicio?' + u
     }
+    const input = (name, cents, ph = '') => `<input name="${name}" inputmode="decimal" value="${cents ? (cents / 100).toLocaleString('es-AR', { maximumFractionDigits: 2 }) : ''}" placeholder="${ph}">`
     const hidden = (name, value) => `<input type="hidden" name="${name}" value="${esc(value)}">`
     const change = (c, b) => !b ? '' : `<span class="ini-cambio ${c >= b ? 'sube' : 'baja'}">${c >= b ? '▲' : '▼'} ${Math.round(Math.abs(c - b) / Math.abs(b) * 100)} %</span>`
     const tabs = [['resumen', 'Resumen'], ['envios', 'Envíos'], ['paquetes', 'Paquetes'], ['ganancia', 'Ganancia'], ['costos', 'Costos']]
@@ -558,6 +571,8 @@ ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[
   <div><span>Paquetes</span><b>${list.length}</b></div>
   <div><span>Promedio por paquete</span><b>${money(list.length ? cost(list) / list.length : 0)}</b></div>
 </section>
+<form method="post" action="/panel/inicio/pano" class="ini-filtros">${['cuenta', 'periodo', 'desde', 'hasta', 'agrupar'].map(k => k === 'cuenta' ? hidden(k, shown.id) : params.get(k) ? hidden(k, params.get(k)) : '').join('')}
+  <label>Costo por paño ($)${input('costo_pano', padCost(), '0')}</label><button>Guardar</button></form>
 <p class="ini-nota">Lo que te cuesta la mercadería, sin embalaje ni envío. Cada paquete cuenta el día que sale, no el que se compró.${unknown ? ` <span class="aviso">${count(unknown)} con productos sin costo: <a data-swap href="${esc(keep({ ver: 'costos' }))}">cargalo en Costos</a>.</span>` : ''}</p>
 <section class="ini-panel">${[...groups].map(([name, ks], i) => `<details class="ini-vuelven" ${i ? '' : 'open'}><summary><b>${esc(name)}</b> · ${count(ks.length)} · <b>${costText(ks)}</b></summary>
 <div class="tabla"><table><tr><th>Paquete</th><th>Cálculo</th><th>Costo</th></tr>${ks.map(k => `<tr><td>${k.items.map(l => esc(l.title)).join('<br>')}<small>Comprado ${esc(date(k.at))} · ${{ flex: 'Flex', dropoff: 'Drop-off', full: 'Full' }[k.kind] ?? 'Sin envío'}${k.out ? '' : ' · todavía no salió'}</small></td>
@@ -600,14 +615,13 @@ ${e.missingCost || e.missingZones.size || e.pending ? `<p class="ini-nota aviso"
     }
 
     // Costos: todo lo editable del cálculo.
-    const families = has('groups') ? q('SELECT g.id, g.name, c.unit_cost FROM groups g LEFT JOIN costo_familia c ON c.group_id=g.id WHERE g.account=? ORDER BY g.name').all(shown.id) : []
+    const families = has('groups') ? q('SELECT g.id, g.name, c.unit_cost, c.pads FROM groups g LEFT JOIN costo_familia c ON c.group_id=g.id WHERE g.account=? ORDER BY g.name').all(shown.id) : []
     const t = tariffs()
     const unknown = [...economics(shown.id, now() - 60 * D, now() + 1).missingZones.values()]
-    const input = (name, cents, ph = '') => `<input name="${name}" inputmode="decimal" value="${cents ? (cents / 100).toLocaleString('es-AR', { maximumFractionDigits: 2 }) : ''}" placeholder="${ph}">`
     return head + `
 <form method="post" action="/panel/inicio/costos">${hidden('cuenta', shown.id)}
-<section class="ini-panel"><h2>Costo de la mercadería</h2><p class="ini-nota">Lo que te cuesta una unidad de cada familia (el padre ×1). Un hijo ×4 cuenta cuatro unidades.</p>
-${families.length ? `<div class="tabla"><table><tr><th>Familia</th><th>Costo por unidad</th></tr>${families.map(g => `<tr><td>${esc(g.name)}</td><td>${input('familia_' + g.id, g.unit_cost, 'sin cargar')}</td></tr>`).join('')}</table></div>` : '<p>Armá tus familias en Stock dinámico para cargar el costo de cada producto.</p>'}</section>
+<section class="ini-panel"><h2>Costo de la mercadería</h2><p class="ini-nota">Lo que te cuesta una unidad de cada familia (el padre ×1). Un hijo ×4 cuenta cuatro unidades. Si ponés cuántos paños trae, el costo se calcula solo con el costo por paño de Paquetes.</p>
+${families.length ? `<div class="tabla"><table><tr><th>Familia</th><th>Paños que trae</th><th>Costo por unidad</th></tr>${families.map(g => `<tr><td>${esc(g.name)}</td><td><input name="panos_${g.id}" type="number" min="1" max="1000" value="${g.pads || ''}" placeholder="—" aria-label="Paños que trae ${esc(g.name)}"></td><td>${input('familia_' + g.id, g.unit_cost, 'sin cargar')}</td></tr>`).join('')}</table></div>` : '<p>Armá tus familias en Stock dinámico para cargar el costo de cada producto.</p>'}</section>
 <section class="ini-panel"><h2>Gastos del negocio</h2><p class="ini-nota">Se reparten en el período elegido. Un gasto mensual cuenta la parte de los días que mirás. Dejá el nombre vacío para borrarlo.</p>
 <div class="tabla"><table><tr><th>Gasto</th><th>Monto</th><th>Cada</th><th>Usar</th></tr>
 ${q('SELECT * FROM costos ORDER BY id').all().map(c => `<tr><td><input name="nombre_${c.id}" value="${esc(c.name)}" maxlength="60"></td><td>${input('monto_' + c.id, c.amount, '0')}</td>

@@ -1247,6 +1247,19 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     assert.deepEqual((await paquetes({ periodo: 'hoy' })).map(x => x.slice(0, 11)), ['lunes 23/11'], 'hoy: sólo lo que sale hoy, aunque se haya vendido antes')
     assert.match((await paquetes({ periodo: '30', agrupar: 'semana' }))[0], /^semana del 23\/11 · 2 paquetes · \$28\.800/)
     assert.match((await paquetes({ periodo: '30', agrupar: 'mes' }))[0], /^noviembre de 2026 · 3 paquetes · \$28\.800/)
+    // Costo por paño: la familia que dice cuántos paños trae se calcula sola, y cambiar el monto la actualiza. Vacío: vuelve al costo fijo.
+    const costoFamilia = async () => /name="familia_1"[^>]*value="([^"]*)"/.exec(await (await panel('/panel/inicio?cuenta=7&ver=costos')).text())[1]
+    const gastos = { cuenta: '7', nombre_1: 'Embalaje', monto_1: '1.815', cada_1: 'venta', activo_1: 'on' }
+    await panel('/panel/inicio/pano', { cuenta: '7', costo_pano: '370' })
+    assert.equal(await costoFamilia(), '3.600', 'sin paños indicados, el costo fijo no cambia')
+    await panel('/panel/inicio/costos', { ...gastos, familia_1: '3600', panos_1: '10' })
+    assert.equal(await costoFamilia(), '3.700')
+    await panel('/panel/inicio/pano', { cuenta: '7', costo_pano: '400,50' })
+    assert.equal(await costoFamilia(), '4.005')
+    assert.match((await paquetes({ periodo: '30' }))[0], /2 × \$4\.005/)
+    assert.match(await (await panel('/panel/inicio?cuenta=7&ver=paquetes')).text(), /name="costo_pano"[^>]*value="400,5"/)
+    await panel('/panel/inicio/costos', { ...gastos, familia_1: '3600', panos_1: '' })
+    assert.equal(await costoFamilia(), '3.600')
     delete ml.orders[505]; ml.search = [501, 502, 503, 504]
 
     // Una localidad nueva se asigna una vez: Flex debajo del umbral cobra el 100 % del envío de Mercado Libre.
