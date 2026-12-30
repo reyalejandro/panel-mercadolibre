@@ -223,7 +223,8 @@ export async function portal(cfg) {
   const date = ms => ms ? argentina.format(ms) : '—'
   const dayMonth = new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', day: '2-digit', month: '2-digit' })
   const norm = s => String(s ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
-  const accounts = (all = false) => q(`SELECT * FROM accounts ${all ? '' : 'WHERE active=1'} ORDER BY name`).all()
+  // En el orden en que se conectaron: la primera cuenta es la que se abre y las nuevas van al final.
+  const accounts = (all = false) => q(`SELECT * FROM accounts ${all ? '' : 'WHERE active=1'} ORDER BY rowid`).all()
 
   // ---- Bloques: cada sección es una carpeta con bloque.mjs dentro de un repo de GitHub: { repo, ref, path }.
   // El repo se baja una vez por versión fija (tag o commit) y queda guardado al lado de la base;
