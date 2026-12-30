@@ -47,7 +47,7 @@ function fakeMercadoLibre() {
     MLA3: { id: 'MLA3', seller_id: 7, user_product_id: 'U3', available_quantity: 99, title: 'Pack x4' },
     MLA9: { id: 'MLA9', seller_id: 8, available_quantity: 1, title: 'De otra cuenta' },
     MLA5: { id: 'MLA5', seller_id: 7, user_product_id: 'U5', available_quantity: 99, title: 'Importado x2' },
-    MLA6: { id: 'MLA6', seller_id: 7, user_product_id: 'U1', available_quantity: 99, title: 'Pañal otra publicación' },
+    MLA6: { id: 'MLA6', seller_id: 7, user_product_id: 'U6', available_quantity: 99, title: 'Pañal otra publicación' },
   }
   const sellable = { status: 'active', currency_id: 'ARS', buying_mode: 'buy_it_now', category_id: 'MLA1234', condition: 'new', channels: ['marketplace'],
     shipping: { mode: 'me2', logistic_type: 'drop_off', free_shipping: true }, tags: ['good_quality_thumbnail'] }
@@ -159,6 +159,9 @@ function fakeMercadoLibre() {
     // Flex de la cuenta: suscripción y corte de 13 h entre semana, 12 h el fin de semana; impresora térmica elegida.
     if (url.pathname === '/flex/sites/MLA/users/7/subscriptions/v1') return json([{ mode: 'FLEX', status: 'in', service_id: 55, configuration: { set: { coverage: { capabilities: { cutoff_by_zone: false } } } } }])
     if (url.pathname === '/flex/sites/MLA/users/7/services/55/configurations/delivery-ranges/v1') return json({ delivery_ranges: { week: [{ cutoff: 13 }], saturday: [{ cutoff: 12 }], sunday: [{ cutoff: 12 }] } })
+    // Drop-off: de lunes a sábado, corte a las 11 y entrega hasta las 16; el domingo no se despacha.
+    if (url.pathname === '/users/7/shipping/schedule/xd_drop_off') return json({ schedule: Object.fromEntries(['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+      .map(d => [d, d === 'sunday' ? { work: false, detail: null } : { work: true, detail: [{ from: '16:00', to: '', cutoff: '11:00' }] }])) })
     if (url.pathname === '/users/7/shipping_preferences') return json({ thermal_printer: true })
     // Etiquetas oficiales: un PDF con una página de 10 × 15 cm por envío, como Mercado Libre, o ZPL.
     if (url.pathname === '/shipment_labels' && url.searchParams.get('response_type') === 'zpl2') {
@@ -317,9 +320,14 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     ml.orders[106] = { ...ml.orders[104], id: 106, status: 'paid', shipping: { id: 906 }, order_items: [{ item: { id: 'MLA4' }, quantity: 1 }] }
     await hook(sale(106)); await service.idle()
     assert.equal(ml.items.MLA1.available_quantity, 8)
+    // Con sus opciones de compra, que comparten el stock (MLA1 es del mismo producto que MLA4).
     await panel('/panel/stock/aviso/quitar', { cuenta: '7', aviso: 'MLA4', variante: '' })
+    { const d = new DatabaseSync(config.database, { readOnly: true }); assert.equal(d.prepare("SELECT COUNT(*) AS n FROM listings WHERE item IN ('MLA1','MLA4')").get().n, 0); d.close() }
     ml.orders[106].status = 'cancelled'
     await hook(sale(106)); await service.idle()
+    // Al agregar una publicación, sus opciones de compra entran solas, y también las que aparecen después (en la ronda).
+    await add(['familia', '1'], ['grupo', '1'], ...pick('MLA1', 1)); await service.idle()
+    assert.ok(logs.some(l => /MLA4 · opción de compra vinculada sola a «Max 10 kg» ×1/.test(l)))
     assert.equal(ml.items.MLA1.available_quantity, 9)
     // Venta mayor que el stock: descuenta hasta 0 y, al cancelarse, devuelve sólo lo descontado (no 12).
     ml.orders[108] = { ...ml.orders[104], id: 108, status: 'paid', shipping: { id: 908 }, order_items: [{ item: { id: 'MLA3' }, quantity: 3 }] }
@@ -328,8 +336,6 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     ml.orders[108].status = 'cancelled'
     await hook(sale(108)); await service.idle()
     assert.equal(ml.items.MLA1.available_quantity, 9)
-    await add(['familia', '1'], ['grupo', '1'], ...pick('MLA4', 1))
-    await service.idle()
 
     // Un cambio manual en Mercado Libre se corrige en la ronda; el token se renueva una sola vez.
     ml.items.MLA3.available_quantity = 50
@@ -339,6 +345,17 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     ml.search = [105, 100]
     await service.blocks.get('stock').round()
     assert.equal(ml.refreshes, 1)
+    assert.deepEqual(quantities(), { MLA1: 6, MLA4: 6, MLA2: 3, MLA3: 1 })
+
+    // Una venta por una opción de compra que no estaba vinculada (acá se saca a mano) se recupera en la ronda.
+    { const d = new DatabaseSync(config.database); d.prepare("DELETE FROM listings WHERE item='MLA4'").run(); d.close() }
+    ml.orders[117] = { ...ml.orders[105], id: 117, order_items: [{ item: { id: 'MLA4' }, quantity: 1 }] }
+    await hook(sale(117)); await service.idle()
+    ml.search = [117, 105]
+    await service.blocks.get('stock').round()
+    assert.deepEqual(quantities(), { MLA1: 5, MLA4: 5, MLA2: 2, MLA3: 1 })
+    ml.orders[117].status = 'cancelled'
+    await hook(sale(117)); await service.idle()
     assert.deepEqual(quantities(), { MLA1: 6, MLA4: 6, MLA2: 3, MLA3: 1 })
 
     // Venta que entra mientras corre la ronda: ML ya bajó el aviso y el panel todavía no la contó; la ronda no lo repone.
@@ -464,6 +481,15 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
       await service.blocks.get('stock').round()
       assert.equal(stockOf(), before + 4, 'suma una sola vez, al reingresarla')
       assert.match(await (await panel('/panel/stock')).text(), /7 faltan en el depósito/)
+      // Fixy desconectado (sin lecturas hace más de 2 días, aunque quede el token): no se muestra ni frena una cancelación.
+      { const d = new DatabaseSync(config.database); d.prepare('UPDATE fixy SET seen=0, at=?').run(clock - 3 * 86400000); d.close() }
+      ml.orders[162] = { ...ml.orders[100], id: 162, status: 'paid', shipping: { id: 962 }, date_closed: new Date(clock).toISOString(), order_items: [{ item: { id: 'MLA1' }, quantity: 2 }] }
+      await hook(sale(162)); await service.idle()
+      assert.equal(stockOf(), before + 2)
+      ml.orders[162].status = 'cancelled'; ml.shipments[962] = 'ready_to_ship'
+      await hook(sale(162)); await service.idle()
+      assert.equal(stockOf(), before + 4, 'vuelve entera, sin el tope de Fixy')
+      assert.doesNotMatch(await (await panel('/panel/stock')).text(), /faltan en el depósito|Fixy SKU-MAX/)
       await panel('/panel/stock/resumen', { cuenta: '7', disp_1: String(before) }); await service.idle()
     } finally {
       delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_URL
@@ -509,6 +535,7 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     await hook(sale(109)); await service.idle()
     clock += 60000
     await panel('/panel/stock/grupo/borrar', { grupo: '2' })
+    ml.items.MLA6.user_product_id = 'U1'
     await panel('/panel/stock/importar', { cuenta: '7', datos: JSON.stringify({ grupos: [{ grupo: 'Temporal', packs_disponibles: 50, vinculos: [{ aviso: 'MLA6', factor: 1 }] }] }) })
     await service.idle()
     assert.deepEqual({ ...leer("SELECT id, stock FROM groups WHERE name='Temporal'")[0] }, { id: 2, stock: 50 })
@@ -863,7 +890,7 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
       details: [{ sales_info: [{ transaction_amount: 10000 }] }, { sales_info: [{ transaction_amount: 10000 }] }] }]
 
     const page = await (await panel('/panel/precios')).text()
-    assert.match(page, /aria-current="page">Precios dinámicos/)
+    assert.match(page, /aria-current="page">Precios</)
     assert.ok(page.includes('<a data-swap href="/panel/precios?cuenta=7" aria-current="page">MASTERPET'))
     assert.match(page, /id="prod-U1"/)
     assert.doesNotMatch(page, /id="prod-U2"/, 'un producto con una sola opción no se iguala')
@@ -938,8 +965,9 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
     ml.substatus = { 904: 'printed' }
     ml.shipments[903] = 'delivered'
     ml.logistic = { ...ml.logistic, 901: 'self_service' }
+    ml.due = { ...ml.due, 901: '2026-11-24T23:00:00-03:00' }
     const labelsPage = await (await panel('/panel/etiquetas')).text()
-    assert.match(labelsPage, /aria-current="page">Ventas y etiquetas/)
+    assert.match(labelsPage, /aria-current="page">Etiquetas</)
     assert.ok(labelsPage.includes('<div id="etiquetas" data-cuenta="7">'))
     const shipmentCalls = () => ml.shipmentCalls ?? 0
     const sold = await (await panel('/panel/etiquetas/ventas?cuenta=7&desde=2026-11-24&hasta=2026-11-24')).json()
@@ -949,6 +977,8 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
     assert.equal(sold.rows[0].logistic, 'self_service')
     assert.equal(sold.rows[0].date, '2026-11-24T10:00:00-03:00', 'la hora de la venta, que se muestra en cada una')
     assert.ok([12, 13].includes(sold.cutoff), 'el corte Flex del día, según la suscripción de la cuenta')
+    assert.deepEqual(sold.dropoff, new Date(sold.today + 'T12:00:00Z').getUTCDay() ? { cutoff: '11:00', until: '16:00' } : { cutoff: null, until: null }, 'el corte y el límite de drop-off de hoy')
+    assert.deepEqual(sold.rows.map(r => r.until), ['2026-11-24T23:00:00-03:00', null, null], 'hasta cuándo se entrega cada una')
     assert.equal(sold.printer, 'termica', 'la impresora térmica elegida en Mercado Libre')
     const before = shipmentCalls()
     await panel('/panel/etiquetas/ventas?cuenta=7&desde=2026-11-24&hasta=2026-11-24')
@@ -1207,6 +1237,24 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     assert.match(await vista({ vuelven: 'semana', v_semana: '2026-W47' }), /0 de 2 compradores te compraron más de una vez en la semana del 16\/11\/26/)
     assert.match(await vista({ vuelven: 'rango', v_desde: '2026-11-21', v_hasta: '2026-11-30' }), /0 de 1 compradores/)
     assert.match(await vista({ vuelven: 'anio', v_anio: '2025' }), /No hay compras en 2025/)
+    // Las flechas llevan al período de al lado, incluso en el cambio de año; «Todas las compras» no tiene.
+    const vecinos = async extra => { const [, a, b] = (await vista(extra)).match(/id="vuelven"[\s\S]*/)[0].split('<ul')[0].match(/ini-mover[^>]*>([\s\S]*?)<b>[\s\S]*?<\/b>([\s\S]*?)<\/div>/) ?? []
+      return [a, b].map(x => Object.fromEntries([...new URL(x?.match(/href="([^"]+)"/)?.[1].replaceAll('&#38;', '&') ?? '', 'http://x').searchParams].filter(([k]) => k.startsWith('v_')))) }
+    assert.deepEqual((await vecinos({ vuelven: 'semana', v_semana: '2026-W47' }))[1], { v_semana: '2026-W48' })
+    assert.deepEqual((await vecinos({ vuelven: 'mes', v_mes: '2026-10' }))[1], { v_mes: '2026-11' })
+    assert.deepEqual((await vecinos({ vuelven: 'anio', v_anio: '2025' }))[1], { v_anio: '2026' })
+    assert.deepEqual((await vecinos({ vuelven: 'rango', v_desde: '2026-11-11', v_hasta: '2026-11-20' }))[1], { v_desde: '2026-11-21', v_hasta: '2026-11-30' })
+    assert.deepEqual((await vecinos({ vuelven: 'semana', v_semana: '2025-W52' }))[1], { v_semana: '2026-W01' })
+    assert.deepEqual(await vecinos({}), [{}, {}])
+    // Un carrito es un envío: su costo se cuenta una vez, aunque cada venta lo traiga entero.
+    { const d = new DatabaseSync(join(dir, 'portal.db'))
+      for (const id of ['c1', 'c2']) d.prepare(`INSERT INTO ventas_economia(account, order_id, at, status, total, units, items, shipment, logistic, ship_list, ship_seller, complete, checked)
+        VALUES('7', ?, ?, 'paid', 1000000, 1, '[]', '999', 'xd_drop_off', 600000, 600000, 1, 0)`).run(id, Date.parse('2026-01-10T12:00:00-03:00'))
+      const c = inicio.economics('7', Date.parse('2026-01-10T00:00:00-03:00'), Date.parse('2026-01-11T00:00:00-03:00'))
+      assert.deepEqual([c.shipML, c.pocket, c.sales.filter(s => !s.shared).length], [600000, 1400000, 1])
+      d.exec("DELETE FROM ventas_economia WHERE shipment='999'"); d.close() }
+    // Una dirección que no se puede leer responde 400 y el panel sigue en pie.
+    assert.match(await new Promise((ok, no) => { const { hostname, port } = new URL(base), k = tcpConnect(+port, hostname, () => k.end('GET // HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')); k.on('data', x => ok(String(x))); k.on('error', no) }), /^HTTP\/1.1 400/)
     const csv = await panel('/panel/inicio/compradores.csv?cuenta=7&vuelven=mes&v_mes=2026-11')
     assert.match(csv.headers.get('content-type'), /text\/csv/)
     assert.match(csv.headers.get('content-disposition'), /attachment; filename="compradores-7-/)

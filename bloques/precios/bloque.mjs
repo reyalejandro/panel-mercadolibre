@@ -181,18 +181,24 @@ export default function precios(ctx) {
 
   // Aviso `items_prices` de Mercado Libre: si cambió el precio de una principal con «automático», se igualan sus opciones.
   // Los avisos de las opciones (incluidos los que provocan estas escrituras) no son principales: no hay ciclo.
+  const avisado = new Map()
   async function changed(account, item) {
-    const rule = q('SELECT * FROM price_rules WHERE account=? AND main=? AND auto=1').get(account, item)
+    const rule = q('SELECT r.* FROM price_rules r JOIN accounts a ON a.id=r.account AND a.active=1 WHERE r.account=? AND r.main=? AND r.auto=1').get(account, item)
     if (!rule) return
     let p, result = { done: [], errors: [] }
     try { p = await plan(account, rule.product, item) } catch (e) {
       log(`precios ${item} · ${e.message}`)
+      if (avisado.get(item) === e.message) return
+      avisado.set(item, e.message)
       return notify(`Precios: no se igualaron las opciones de ${item}`, `${e.message}\n\nRevisalo en ${origin}/panel/precios\n`).catch(() => {})
     }
     const todo = p.rows.filter(r => !r.main && !r.error && r.next !== r.current)
     if (todo.length) result = await apply({ ...p, rows: p.rows.filter(r => !r.main) }, 'automático: cambió la principal')
     const pending = [...p.rows.filter(r => r.error).map(r => `${r.item}: ${r.error}`), ...result.errors]
-    if (!result.done.length && !pending.length) return
+    if (!result.done.length && !pending.length) return avisado.delete(item)
+    // El mismo problema se avisa una vez, no en cada revisión de media hora.
+    if (!result.done.length && avisado.get(item) === pending.join()) return
+    avisado.set(item, pending.join())
     await notify(`Precios: ${p.rows[0].title}`, [
       `La principal ${item} cambió a ${pesos(p.rows[0].price)} y deja ${pesos(p.target)}.`, '',
       ...result.done.map(r => `${r.item} (${kind(r.type)}): ${pesos(r.current)} → ${pesos(r.next)}`),
@@ -350,11 +356,6 @@ export default function precios(ctx) {
           <input type="hidden" name="plan" value="${esc(p.id)}"><button>Aplicar estos precios</button>
           <small>Vale 15 minutos. Impuestos: ${percent(p.tax.bp)} (${p.tax.source === 'manual' ? 'cargado a mano' : 'de las últimas ventas'}).</small></form>`
       sections.push(editor + `
-<details class="bloque" id="impuestos-${esc(a.id)}" open><summary><h2>Impuestos y retenciones de ${esc(a.name)}</h2></summary>
-  <form method="post" action="/panel/precios/impuestos" class="caja fila"><input type="hidden" name="cuenta" value="${esc(a.id)}">
-    <label>Porcentaje sobre el precio (vacío = calcularlo de las ventas)<input name="porcentaje" inputmode="decimal" value="${manual ? esc(String(Number(manual) / 100).replace('.', ',')) : ''}" placeholder="${auto ? esc(percent(auto.bp)) : 'automático'}"></label>
-    <span>${manual ? 'Se usa el porcentaje cargado.' : auto ? `De las retenciones de las últimas ${auto.orders} ventas: <b>${percent(auto.bp)}</b> (${esc(date(auto.at))}).` : 'Se calcula con el primer cálculo, de las últimas 50 ventas.'}</span>
-    <button>Guardar</button></form></details>
 <details class="bloque" id="precios-${esc(a.id)}" open><summary><h2>Productos con opciones de compra · ${esc(a.name)}</h2></summary>
   ${problem ? `<p class="caja aviso">No se pudo leer el catálogo: ${esc(problem)}</p>` : ''}
   ${products.map(([product, members]) => {
@@ -376,20 +377,25 @@ export default function precios(ctx) {
       ${shown?.product === product && shown.account === a.id ? preview(shown) : ''}
     </details>`
   }).join('') || '<p class="caja">No hay productos con dos o más opciones de compra en esta cuenta.</p>'}
-</details>`)
+</details>
+<details class="bloque" id="impuestos-${esc(a.id)}"><summary><h2>Impuestos y retenciones de ${esc(a.name)}</h2></summary>
+  <form method="post" action="/panel/precios/impuestos" class="caja fila"><input type="hidden" name="cuenta" value="${esc(a.id)}">
+    <label>Porcentaje sobre el precio (vacío = calcularlo de las ventas)<input name="porcentaje" inputmode="decimal" value="${manual ? esc(String(Number(manual) / 100).replace('.', ',')) : ''}" placeholder="${auto ? esc(percent(auto.bp)) : 'automático'}"></label>
+    <span>${manual ? 'Se usa el porcentaje cargado.' : auto ? `De las retenciones de las últimas ${auto.orders} ventas: <b>${percent(auto.bp)}</b> (${esc(date(auto.at))}).` : 'Se calcula con el primer cálculo, de las últimas 50 ventas.'}</span>
+    <button>Guardar</button></form></details>`)
     }
-    const changes = q('SELECT * FROM price_log ORDER BY id DESC LIMIT 30').all()
+    const changes = q('SELECT * FROM price_log WHERE account=? ORDER BY id DESC LIMIT 30').all(accounts[0]?.id ?? '')
     return `<style>${CSS}</style><h1>Precios dinámicos</h1>
 <p style="color:var(--suave)">Escribís el precio de la opción principal y las otras opciones de compra del mismo producto (otro tipo de publicación o cuotas) quedan con la misma ganancia: precio − cargo de Mercado Libre − envío − impuestos, redondeado hacia arriba a $100. Las variantes (10 y 80 paños, por ejemplo) son otro producto y no se tocan. Nada cambia sin «Aplicar», salvo los productos con «Automático».</p>
 ${sections.join('')}
-<details class="bloque" id="cambios-precio" open><summary><h2>Últimos cambios de precio</h2></summary><div class="caja tabla"><table><tr><th>Hora</th><th>Aviso</th><th>Precio</th><th>Por qué</th></tr>
+<details class="bloque" id="cambios-precio"><summary><h2>Últimos cambios de precio</h2></summary><div class="caja tabla"><table><tr><th>Hora</th><th>Aviso</th><th>Precio</th><th>Por qué</th></tr>
 ${changes.map(c => `<tr><td>${esc(date(c.at))}</td><td>${esc(c.title)}<small>${esc(c.item)}</small></td><td>${pesos(c.before)} → ${pesos(c.after)}</td><td>${esc(c.reason)}</td></tr>`).join('') || '<tr><td colspan="4">Todavía no hubo cambios.</td></tr>'}</table></div></details>`
   }
 
   const later = queue()
   let timer = null, stopped = false
   return {
-    id: 'precios', title: 'Precios dinámicos',
+    id: 'precios', title: 'Precios',
     page: (params, { shown }) => page(params, shown ? [shown] : [], date),
     route: ({ method, path, form, account }) => method === 'POST' ? route(path, form, account) : null,
     // Cambió un precio: si es la principal de un producto con «automático», se igualan sus opciones de compra.

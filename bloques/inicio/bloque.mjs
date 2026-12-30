@@ -26,6 +26,10 @@ export default function inicio(ctx) {
     if (!q("SELECT 1 FROM pragma_table_info('ventas_economia') WHERE name=?").get(column)) db.exec(`ALTER TABLE ventas_economia ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`)
   }
   const has = table => !!q("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)
+  // Al borrar una familia se va su costo: SQLite reusa el número y la próxima familia nueva lo heredaba.
+  if (has('groups')) db.exec('CREATE TRIGGER IF NOT EXISTS costo_de_familia_borrada AFTER DELETE ON groups BEGIN DELETE FROM costo_familia WHERE group_id=OLD.id; END')
+  // Ventas que quedaron con el envío en $0 por una lectura fallida: se vuelven a leer.
+  q("UPDATE ventas_economia SET complete=0 WHERE complete=1 AND shipment<>'' AND (logistic='' OR (ship_list=0 AND ship_seller=0))").run()
   // Paños que trae una unidad de la familia: con eso, su costo sale del costo por paño.
   if (!q("SELECT 1 FROM pragma_table_info('costo_familia') WHERE name='pads'").get()) db.exec('ALTER TABLE costo_familia ADD COLUMN pads INTEGER NOT NULL DEFAULT 0')
   const padCost = () => Number(setting('costo_pano', 0))
@@ -127,8 +131,10 @@ export default function inicio(ctx) {
         let shipping = {}
         if (r.shipment) {
           const [costs, ship] = await Promise.all([
-            ml(account, `/shipments/${r.shipment}/costs`).catch(() => null),
-            ml(account, `/shipments/${r.shipment}`).catch(() => null)])
+            ml(account, `/shipments/${r.shipment}/costs`).catch(e => e.http === 404 ? null : undefined),
+            ml(account, `/shipments/${r.shipment}`).catch(e => e.http === 404 ? null : undefined)])
+          // Falló la lectura: queda como estaba y se intenta en la próxima; si no, el envío figuraba en $0 para siempre.
+          if (costs === undefined || ship === undefined) { progress.done++; continue }
           const seller = (costs?.senders ?? []).find(x => String(x.user_id) === account) ?? costs?.senders?.[0]
           const address = ship?.destination?.shipping_address ?? ship?.receiver_address ?? {}
           shipping = { logistic: String(ship?.logistic?.type ?? ship?.logistic_type ?? ''), list: cents(costs?.gross_amount), seller: cents(seller?.cost),
@@ -203,7 +209,13 @@ export default function inicio(ctx) {
     const tariff = tariffs()
     const missingZones = new Map()
     let missingCost = 0
+    // En un carrito cada venta trae el costo del envío entero: lo lleva una sola (shared: las demás).
+    const carts = new Map(), charged = new Set()
+    for (const r of rows) if (r.shipment) carts.set(r.shipment, (carts.get(r.shipment) ?? 0) + r.total)
     const sales = rows.map(r => {
+      const shared = !!r.shipment && charged.has(r.shipment)
+      charged.add(r.shipment)
+      if (shared) r = { ...r, ship_seller: 0, ship_list: 0, flex_comp: 0 }
       const flex = r.logistic === 'self_service'
       const kind = flex ? 'flex' : r.logistic === 'fulfillment' ? 'full' : r.shipment ? 'dropoff' : 'sin envío'
       // Flex: lo que cobra Fixy por la zona, menos lo que paga Mercado Libre. Si Mercado Libre todavía no informó la compensación,
@@ -214,10 +226,10 @@ export default function inicio(ctx) {
         // Sin zona elegida no se cuenta ni Fixy ni lo que paga Mercado Libre: un costo a medias daría negativo.
         // «Fuera de zona»: Fixy no entrega ahí; se cuenta lo que paga Mercado Libre y el gasto «por envío Flex» de Costos.
         if (!zone) missingZones.set(placeKey(r.city), r.city)
-        else {
+        else if (!shared) {
           fixy = tariff[zone] ?? 0
-          // El umbral es por compra (el total de la orden), como el envío gratis de Mercado Libre.
-          mlPays = r.flex_comp || Math.round(r.ship_list * (r.total >= threshold() ? bonus() : 10000) / 10000)
+          // El umbral es por compra (el total del carrito), como el envío gratis de Mercado Libre.
+          mlPays = r.flex_comp || Math.round(r.ship_list * ((carts.get(r.shipment) ?? r.total) >= threshold() ? bonus() : 10000) / 10000)
           estimated = !r.flex_comp
         }
         ship = r.ship_seller + fixy - mlPays
@@ -232,16 +244,17 @@ export default function inicio(ctx) {
         else { i.packs = i.qty * f.factor; i.unitCost = c; cogs += i.packs * c }
       }
       if (!known) missingCost++
-      return { ...r, kind, ship, fixy, mlPays, zone, estimated, cogs, known }
+      return { ...r, shared, kind, ship, fixy, mlPays, zone, estimated, cogs, known }
     })
     const shown = sales.filter(s => !['flex', 'dropoff'].includes(s.kind) || kinds.includes(s.kind))
     const sum = (list, f) => list.reduce((t, x) => t + f(x), 0)
     const revenue = sum(sales, s => s.total)
+    const trips = (list, kind) => list.filter(s => s.kind === kind && !s.shared).length
     const days = Math.max(1, (to - from) / 86400000)
     const custom = q('SELECT * FROM costos WHERE active=1').all().map(c => {
       const value = { venta: c.amount * sales.length, unidad: c.amount * sum(sales, s => s.units), mes: Math.round(c.amount * days / 30.4),
-        porcentaje: Math.round(revenue * c.amount / 10000), flex: c.amount * sales.filter(s => s.kind === 'flex').length,
-        dropoff: c.amount * sales.filter(s => s.kind === 'dropoff').length }[c.per] ?? 0
+        porcentaje: Math.round(revenue * c.amount / 10000), flex: c.amount * trips(sales, 'flex'),
+        dropoff: c.amount * trips(sales, 'dropoff') }[c.per] ?? 0
       return { name: c.name, value }
     })
     const fees = { pct: sum(sales, s => s.fee_pct), fixed: sum(sales, s => s.fee_fixed), other: sum(sales, s => s.fee_other) }
@@ -369,6 +382,17 @@ export default function inicio(ctx) {
       (b.total / 100).toFixed(2).replace('.', ','), b.packs.join(' | ')])
     return '﻿' + [head, ...rows].map(r => r.map(cell).join(';')).join('\r\n') + '\r\n'
   }
+  // El período de al lado (año, mes, semana o el mismo largo del rango), para las flechas.
+  function returningMoved({ kind, from, to }, step) {
+    if (kind === 'rango') return { v_desde: ymdAR(from + step * (to - from)), v_hasta: ymdAR(to - D + step * (to - from)) }
+    const at = step > 0 ? to : from - D
+    return { ['v_' + kind]: kind === 'semana' ? isoWeek(at) : ymdAR(at).slice(0, kind === 'anio' ? 4 : 7) }
+  }
+  // Semana ISO (2026-W53): la del jueves de esa semana.
+  function isoWeek(ms) {
+    const thursday = ymdAR(monday(ms) + 3 * D), year = thursday.slice(0, 4)
+    return `${year}-W${String(1 + Math.floor((Date.parse(thursday) - Date.parse(year + '-01-01')) / (7 * D))).padStart(2, '0')}`
+  }
   function returningSection(account, params) {
     const w = returningWindow(params)
     const r = returning(account, w.from, w.to)
@@ -385,10 +409,15 @@ export default function inicio(ctx) {
   <select name="vuelven" aria-label="Período de las compras" onchange="for(const i of this.form.querySelectorAll('[data-k]'))i.hidden=!i.dataset.k.split(' ').includes(this.value)">${[['todo', 'Todas las compras'], ['anio', 'Un año'], ['mes', 'Un mes'], ['semana', 'Una semana'], ['rango', 'Elegir fechas…']].map(([k, t]) => `<option value="${k}" ${w.kind === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
   <select name="v_anio" aria-label="Año" data-k="anio" ${show('anio')}>${years.map(y => `<option ${params.get('v_anio') === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
   <input type="month" name="v_mes" aria-label="Mes" data-k="mes" value="${val('v_mes') || ymdAR(now()).slice(0, 7)}" ${show('mes')}>
-  <input type="week" name="v_semana" aria-label="Semana" data-k="semana" value="${val('v_semana')}" placeholder="2026-W48" ${show('semana')}>
+  <input type="week" name="v_semana" aria-label="Semana" data-k="semana" value="${val('v_semana') || isoWeek(now())}" placeholder="2026-W48" ${show('semana')}>
   <input type="date" name="v_desde" aria-label="Desde" data-k="rango" value="${val('v_desde')}" ${show('rango')}><input type="date" name="v_hasta" aria-label="Hasta" data-k="rango" value="${val('v_hasta')}" ${show('rango')}>
   <a class="ini-exportar" href="/panel/inicio/compradores.csv?${esc(String(csv))}" download>Exportar compradores (CSV)</a>
 </form>
+${w.kind === 'todo' ? '' : `<div class="ini-mover" role="group" aria-label="Mover el período">${[[-1, '‹', 'Anterior', w.from > first], [1, '›', 'Siguiente', w.to <= now()]].map(([step, sign, text, on]) => {
+    const u = new URLSearchParams(params)
+    for (const [k, v] of Object.entries(returningMoved(w, step))) u.set(k, v)
+    return on ? `<a data-swap href="/panel/inicio?${esc(String(u))}" aria-label="${text}">${sign}</a>` : `<span aria-hidden="true">${sign}</span>`
+  }).join(`<b>${esc(w.label.replace(/^en (la )?/, ''))}</b>`)}</div>`}
 ${!r.buyers ? `<p class="ini-nota">No hay compras ${esc(w.label ?? '')}.</p>` : `<p class="ini-nota">${r.back} de ${r.buyers} compradores te compraron más de una vez ${w.label ? esc(w.label) : `desde el ${fullDate.format(r.since)}`} (${pct(r.back, r.buyers)})${r.average === null ? '' : `; entre una compra y la siguiente pasan ${gapText(r.average)} en promedio`}. Un carrito con varios productos cuenta como una compra.${w.label ? '' : ` Mercado Libre entrega sólo el último año de ventas: lo anterior al ${fullDate.format(first)} no está.`}</p>`}
 ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'}><summary><b>${n} compras</b> · ${list.length} comprador${list.length === 1 ? '' : 'es'}</summary>
 <ul class="ini-recorridos">${list.map(b => `<li><div class="ini-quien"><b>${esc(b.name)}</b><small>${n} compras en ${gapText(b.span)}</small></div>
@@ -548,10 +577,10 @@ ${returningSection(shown.id, params)}`
       const groups = new Map()
       for (const s of list) {
         const k = bucket(group, s.at), g = groups.get(k) ?? { n: 0, ml: 0, fixy: 0, pays: 0, real: 0 }
-        g.n++; g.ml += s.ship_seller; g.fixy += s.fixy; g.pays += s.mlPays; g.real += s.ship
+        g.n += s.shared ? 0 : 1; g.ml += s.ship_seller; g.fixy += s.fixy; g.pays += s.mlPays; g.real += s.ship
         groups.set(k, g)
       }
-      const total = list.reduce((t, s) => t + s.ship, 0)
+      const total = list.reduce((t, s) => t + s.ship, 0), trips = list => list.filter(s => !s.shared).length
       const flex = list.filter(s => s.kind === 'flex'), drop = list.filter(s => s.kind === 'dropoff')
       return head + `
 <form method="get" action="/panel/inicio" class="ini-filtros" role="search" ${RELOAD}>${hidden('cuenta', shown.id)}${hidden('ver', 'envios')}${hidden('periodo', p.key)}${p.n ? hidden('mover', p.n) : ''}${params.get('desde') ? hidden('desde', params.get('desde')) : ''}${params.get('hasta') ? hidden('hasta', params.get('hasta')) : ''}
@@ -561,17 +590,17 @@ ${returningSection(shown.id, params)}`
   <label>Agrupar${groupSelect(group)}</label>
   <button class="secundario">Filtrar</button></form>
 <section class="ini-cifras">
-  <div class="ini-real"><span>Gastado en envíos</span><b>${money(total)}</b><small>${list.length} envío(s) · ${esc(p.label)}</small></div>
-  <div><span>Flex</span><b>${money(flex.reduce((t, s) => t + s.ship, 0))}</b><small>${flex.length} envío(s)${flex.some(s => s.estimated) ? ' · compensación estimada en algunos' : ''}</small></div>
-  <div><span>Drop-off</span><b>${money(drop.reduce((t, s) => t + s.ship, 0))}</b><small>${drop.length} envío(s)</small></div>
-  <div><span>Promedio por envío</span><b>${money(list.length ? total / list.length : 0)}</b><small>${pct(total, e.revenue)} de lo facturado</small></div>
+  <div class="ini-real"><span>Gastado en envíos</span><b>${money(total)}</b><small>${trips(list)} envío(s) · ${esc(p.label)}</small></div>
+  <div><span>Flex</span><b>${money(flex.reduce((t, s) => t + s.ship, 0))}</b><small>${trips(flex)} envío(s)${flex.some(s => s.estimated) ? ' · compensación estimada en algunos' : ''}</small></div>
+  <div><span>Drop-off</span><b>${money(drop.reduce((t, s) => t + s.ship, 0))}</b><small>${trips(drop)} envío(s)</small></div>
+  <div><span>Promedio por envío</span><b>${money(list.length ? total / trips(list) : 0)}</b><small>${pct(total, e.revenue)} de lo facturado</small></div>
 </section>
 <section class="ini-panel"><h2>Por ${GROUPS[group]}</h2><div class="tabla"><table><tr><th>Período</th><th>Envíos</th><th>Cobra Mercado Libre</th><th>Cobra Fixy</th><th>Paga Mercado Libre</th><th>Costo real</th></tr>
 ${[...groups].map(([k, g]) => `<tr><td>${esc(k)}</td><td>${g.n}</td><td>${money(g.ml)}</td><td>${money(g.fixy)}</td><td>${money(g.pays)}</td><td><b>${money(g.real)}</b></td></tr>`).join('') || '<tr><td colspan="6">Sin envíos en este período.</td></tr>'}</table></div></section>
 <details class="ini-panel" id="ini-detalle"><summary><h2>Cada envío</h2></summary><div class="tabla"><table><tr><th>Fecha</th><th>Venta</th><th>Tipo</th><th>Cálculo</th><th>Costo real</th></tr>
 ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[0]?.title ?? '')}<small>${esc(s.order_id)} · ${money(s.total)}</small></td>
   <td>${s.kind === 'flex' ? `Flex<small>${esc(s.zone ?? 'zona sin elegir')} · ${esc(s.city)}</small>` : 'Drop-off'}</td>
-  <td><small>${s.kind === 'flex' ? `Fixy ${money(s.fixy)} − Mercado Libre ${money(s.mlPays)}${s.estimated ? ' (estimado)' : ''}${s.ship_seller ? ` + cargo ${money(s.ship_seller)}` : ''}` : `Mercado Libre cobra ${money(s.ship_seller)} (lista ${money(s.ship_list)})`}</small></td>
+  <td><small>${s.shared ? 'mismo envío que otra venta del carrito' : s.kind === 'flex' ? `Fixy ${money(s.fixy)} − Mercado Libre ${money(s.mlPays)}${s.estimated ? ' (estimado)' : ''}${s.ship_seller ? ` + cargo ${money(s.ship_seller)}` : ''}` : `Mercado Libre cobra ${money(s.ship_seller)} (lista ${money(s.ship_list)})`}</small></td>
   <td><b>${money(s.ship)}</b></td></tr>`).join('') || '<tr><td colspan="5">Sin envíos.</td></tr>'}</table></div></details>`
     }
 
@@ -765,5 +794,6 @@ details.ini-panel summary h2{margin:0}
 .ini-leyenda td:nth-child(2),.ini-leyenda td:nth-child(3){font-variant-numeric:tabular-nums;white-space:nowrap}.ini-total td{font-weight:700;border-top:2px solid var(--linea)}
 .ini-tarifas{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:8px 0}
 .ini-panel h3{font-size:14px;margin:14px 0 4px}
-@media (max-width:720px){.ini-recorridos>li{grid-template-columns:1fr;gap:6px}.ini-torta-zona{grid-template-columns:1fr}.ini-torta{max-width:260px;margin:0 auto}.ini-cifras b{font-size:24px}.ini-vistas{width:100%}.ini-vistas a{flex:1;text-align:center;padding:9px 6px}
-  .ini-leyenda td:first-child{display:flex}}`
+@media (max-width:720px){.ini-recorridos>li{grid-template-columns:1fr;gap:6px}.ini-torta-zona{grid-template-columns:1fr}.ini-torta{width:240px;margin:0 auto}.ini-cifras b{font-size:24px}.ini-vistas{width:100%}.ini-vistas a{flex:1;text-align:center;padding:9px 6px}
+  .ini-leyenda tr{flex-wrap:nowrap}main .ini-leyenda td[data-l]::before{display:none}.ini-leyenda td{flex:0 0 auto;text-align:right}.ini-leyenda td:nth-child(3){width:52px}
+  .ini-leyenda td:first-child{display:flex;flex:1 1 auto;text-align:left}.ini-torta b{font-size:20px}}`

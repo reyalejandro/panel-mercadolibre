@@ -149,8 +149,9 @@ export default function stock(ctx) {
   // Familia conectada a Fixy: sus ingresos (también las devoluciones que llegan al depósito) los suma Fixy.
   // En instalaciones con canal web, cada vendedor necesita su propio token de Fixy.
   const fixyToken = account => process.env[`FIXY_API_TOKEN_${account}`] || (ctx.channelAccount ? undefined : process.env.FIXY_API_TOKEN)
+  // Si Fixy no se lee hace 2 días está desconectado: las devoluciones y cancelaciones vuelven al stock sin esperarlo.
   const viaFixy = groupId => !!fixyToken(groupRow.get(groupId)?.account) &&
-    !!q('SELECT 1 FROM listings l JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1').get(groupId)
+    !!q('SELECT 1 FROM listings l JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1 AND f.at > ?').get(groupId, now() - 2 * 86400000)
   async function creditReturn(account, orderId, partial = null) {
     const rows = q('SELECT * FROM sales WHERE account=? AND order_id=? AND returned=2').all(account, String(orderId))
     let added = 0
@@ -389,13 +390,43 @@ export default function stock(ctx) {
         }
       })
     }
-    for (const groupId of touched) enqueue(`grupo ${groupId}`, () => syncGroup(groupId, true, !!sale))
+    for (const groupId of touched) enqueue(`grupo ${groupId} por la web`, () => syncGroup(groupId, true, !!sale))
     return { body: { aplicado: touched.length > 0 } }
+  }
+
+  // Las opciones de compra de un producto comparten su stock: si una está en una familia, las demás entran solas con el mismo factor
+  // (también las que se crean después). Sin esto sus ventas no descontaban. Se releen las ventas desde que se cargó el stock.
+  async function linkOptions(account) {
+    const known = new Map(q("SELECT product, group_id, factor FROM listings WHERE account=? AND product<>'' AND variation='' ORDER BY rowid DESC").all(account).map(r => [r.product, r]))
+    if (!known.size) return
+    for (const c of await catalog(account)) {
+      const f = !c.variation && c.status !== 'closed' && known.get(c.product)
+      if (!f || listing.get(account, c.id, '')) continue
+      tx(() => {
+        const g = groupRow.get(f.group_id)
+        if (!g) return
+        q('INSERT INTO listings(account, item, variation, group_id, factor, title, thumb, product, mlfamily) VALUES(?,?,?,?,?,?,?,?,?)')
+          .run(account, c.id, '', g.id, f.factor, c.title.slice(0, 120), c.thumb, c.product, c.mlfamily)
+        if (g.loaded_at) q('UPDATE accounts SET checked_until=MIN(checked_until, ?) WHERE id=?').run(Math.max(g.loaded_at, now() - 30 * 86400000), account)
+        log(`${c.id} · opción de compra vinculada sola a «${g.name}» ×${f.factor}`)
+      })
+    }
+  }
+  // Las ventas que llegan por aviso no esperan a que termine la ronda: se atienden entre una familia y otra.
+  const waiting = new Map()
+  async function attend() {
+    for (const [key, [account, order]] of waiting) {
+      waiting.delete(key)
+      try { await processOrder(account, order, null, true) } catch (e) { log(`error · orden ${key} · ${e.message}`) }
+    }
   }
 
   // Ronda de respaldo: trae las órdenes cambiadas desde la última ronda y corrige todos los avisos.
   async function round() {
-    for (const a of q('SELECT id, checked_until FROM accounts WHERE active=1').all()) {
+    for (const { id } of q('SELECT id FROM accounts WHERE active=1').all()) {
+      try { await linkOptions(id) } catch (e) { log(`error · opciones de compra de la cuenta ${id} · ${e.message}`) }
+      const a = q('SELECT id, checked_until FROM accounts WHERE id=?').get(id)
+      if (!a) continue
       try { await roundAccount(a) } catch (e) { log(`error · ronda de la cuenta ${a.id} · ${e.message}`) }
       try { await checkReturns(a.id) } catch (e) { log(`error · devoluciones de la cuenta ${a.id} · ${e.message}`) }
     }
@@ -416,6 +447,7 @@ export default function stock(ctx) {
       }
       const page = await ml(a.id, `/orders/search?seller=${a.id}&order.date_last_updated.from=${encodeURIComponent(from)}&sort=date_asc&limit=50&offset=${offset}`)
       for (const o of page?.results ?? []) {
+        await attend()
         try { await processOrder(a.id, String(o.id), o) } catch (e) {
           hasta = Math.min(hasta, Date.parse(o.date_last_updated) || 0)
           log(`error · venta ${o.id} de la cuenta ${a.id} · ${e.message}`)
@@ -428,6 +460,7 @@ export default function stock(ctx) {
     // Sólo si nadie la movió mientras tanto (importar la rebobina para releer ventas del hueco).
     if (!topado) q('UPDATE accounts SET checked_until=? WHERE id=? AND checked_until=?').run(Math.max(a.checked_until, hasta, started - 6 * 3600000), a.id, a.checked_until)
     for (const g of q('SELECT id FROM groups WHERE account=?').all(a.id)) {
+      await attend()
       try { await syncGroup(g.id, false, true) } catch (e) { log(`error · familia ${g.id} · ${e.message}`) }
     }
   }
@@ -524,7 +557,7 @@ export default function stock(ctx) {
           }
           return gid
         })
-        enqueue(`grupo ${groupId}`, () => syncGroup(groupId))
+        enqueue(`grupo ${groupId}`, async () => { await linkOptions(id).catch(() => {}); await syncGroup(groupId) })
         return { ok: `${keys.length} publicación(es) agregada(s) a «${target?.name ?? name}»` }
       }
       case '/panel/stock/grupo/renombrar': {
@@ -585,7 +618,11 @@ export default function stock(ctx) {
       case '/panel/stock/aviso/quitar': {
         const id = account()
         snapshot(id, `antes de quitar ${String(f.get('aviso')).slice(0, 20)}`)
-        q('DELETE FROM listings WHERE account=? AND item=? AND variation=?').run(id, String(f.get('aviso')), String(f.get('variante') ?? ''))
+        // Con todas sus opciones de compra: comparten el stock y en la familia se ven como una sola.
+        const key = [id, String(f.get('aviso')), String(f.get('variante') ?? '')]
+        const product = q('SELECT product FROM listings WHERE account=? AND item=? AND variation=?').get(...key)?.product
+        if (product && !key[2]) q("DELETE FROM listings WHERE account=? AND product=? AND variation=''").run(id, product)
+        q('DELETE FROM listings WHERE account=? AND item=? AND variation=?').run(...key)
         return { ok: 'Publicación quitada de la familia' }
       }
     }
@@ -648,7 +685,7 @@ export default function stock(ctx) {
     const board = warnings.length ? `<section class="aviso-lista" role="status"><b>Para revisar (${warnings.length})</b><ul>${warnings.map(w => `<li>${w}</li>`).join('')}</ul></section>` : ''
 
     const family = g => `
-      <details class="grupo" id="fam-${g.id}" open>
+      <details class="grupo" id="fam-${g.id}" ${g.problem ? 'open' : ''}>
         <summary><h3>${esc(g.name)}</h3><small>stock ${g.stock}${g.problem ? ' · revisar' : ''}</small></summary>
         <div class="cabeza">
           ${form('/panel/stock/grupo/renombrar', hidden('cuenta', g.account) + hidden('grupo', g.id) + `<label>Nombre<input name="nombre" maxlength="80" value="${esc(g.name)}" required></label>`, 'Renombrar', 'class="fila"')}
@@ -666,7 +703,8 @@ export default function stock(ctx) {
     // (cancelaciones ya preparadas sin reingresar, roturas o pérdidas). Si Fixy no llega a ese número, falta mercadería.
     const total = g => {
       const back = q('SELECT COALESCE(SUM(units), 0) AS n FROM sales WHERE group_id=? AND returned=2').get(g.id).n
-      return `<b>${g.stock + back + g.missing}</b>${back ? `<small>${back} volviendo</small>` : ''}${g.missing ? `<small class="aviso">${g.missing} faltan en el depósito</small>` : ''}`
+      const missing = viaFixy(g.id) ? g.missing : 0
+      return `<b>${g.stock + back + missing}</b>${back ? `<small>${back} volviendo</small>` : ''}${missing ? `<small class="aviso">${missing} faltan en el depósito</small>` : ''}`
     }
     const summary = a => !groups.length ? '' : form('/panel/stock/resumen', hidden('cuenta', a.id) + `
       <div class="todas">
@@ -674,7 +712,7 @@ export default function stock(ctx) {
         <label class="check"><input type="checkbox" name="todas_aviso"> Mismo aviso por correo para todas</label><input name="aviso_todas" type="number" min="0" placeholder="con">
       </div>
       <div class="tabla"><table><tr><th>Familia</th><th>Cargado</th><th>Ahora</th><th>Debería tener</th><th>Disponible para vender</th><th>Avisarme por correo con</th></tr>
-      ${groups.map(g => `<tr><td>${esc(g.name)}${fixyToken(g.account) ? q("SELECT DISTINCT l.sku, f.seen FROM listings l LEFT JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1 AND l.sku<>''").all(g.id)
+      ${groups.map(g => `<tr><td>${esc(g.name)}${viaFixy(g.id) ? q("SELECT DISTINCT l.sku, f.seen FROM listings l LEFT JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1 AND l.sku<>''").all(g.id)
         .map(s => `<small>Fixy ${esc(s.sku)}: ${s.seen ?? 'sin leer'}</small>`).join('') : ''}${g.problem ? '<small class="aviso">Revisar abajo</small>' : ''}</td>
         <td>${g.loaded}<small>${date(g.loaded_at)}</small></td><td><b>${g.stock}</b><small>${g.loaded_at && g.loaded >= g.stock ? `${g.loaded - g.stock} vendidas` : ''}</small></td>
         <td>${total(g)}</td>
@@ -702,29 +740,30 @@ ${board}
 ${shown ? `<details class="bloque" id="para-imprimir" open><summary><h2>Etiquetas para imprimir</h2></summary><link rel="stylesheet" href="/panel/etiquetas/archivos/${version}/etiquetas.css">
   <div id="etiquetas" data-cuenta="${esc(shown.id)}" data-resumen><p class="caja">Cargando…</p></div><script type="module" src="/panel/etiquetas/archivos/${version}/app.js"></script></details>
   <details class="bloque" id="cantidades" open><summary><h2>Cantidades de ${esc(shown.name)}</h2></summary>${summary(shown) || '<p class="caja">Todavía no hay familias: armalas con el buscador.</p>'}</details>
-  <details class="bloque" id="buscar" open><summary><h2>Buscar publicaciones</h2></summary>${finder(shown)}</details>
+` : '<p class="caja">Conectá una cuenta de Mercado Libre en Ajustes.</p>'}
+${returning.length ? `<details class="bloque" id="devoluciones" open><summary><h2>Devoluciones en camino</h2></summary><div class="caja tabla"><p>Se suman al stock solas cuando Mercado Libre informa que llegaron a tu depósito. Si ya la tenés, sumala a mano.</p>
+<table><tr><th>Venta</th><th>Familia</th><th>Unidades</th><th></th></tr>${returning.map(r => `<tr><td>${esc(r.order_id)}<small>${date(r.at)}</small></td><td>${esc(r.group_name)}</td><td>+${r.units}</td>
+<td>${form('/panel/stock/devolucion', hidden('cuenta', shown.id) + hidden('venta', r.order_id), 'Ya la recibí')}</td></tr>`).join('')}</table></div></details>` : ''}
+<details class="bloque" id="dias"><summary><h2>Descontado por día (últimos 30)</h2></summary><div class="caja tabla"><table><tr><th>Día</th><th>SKU</th><th>Familia</th><th>Unidades</th><th>Ventas</th><th>Canceladas o devueltas</th></tr>
+${days.map(d => `<tr><td>${d.day}</td><td>${esc(d.sku ?? '')}</td><td>${esc(d.group_name)}</td><td>${d.units}</td><td>${d.sales}</td><td>${d.back || ''}</td></tr>`).join('') || '<tr><td colspan="6">Sin ventas todavía.</td></tr>'}</table></div></details>
+<details class="bloque" id="ventas"><summary><h2>Últimas ventas</h2></summary><div class="caja tabla"><table><tr><th>Hora</th><th>Venta</th><th>Familia</th><th>Unidades</th><th>Stock</th></tr>
+${last.map(s => `<tr><td>${date(s.at)}</td><td>${esc(s.order_id)}</td><td>${esc(s.group_name)}</td><td>${s.returned === 1 ? '+' : '−'}${s.units}</td><td>${s.before} → ${s.after}${s.returned === 1 ? ' (cancelada, devuelta)' : s.returned === 2 ? ' (devolución en camino)' : ''}</td></tr>`).join('') || '<tr><td colspan="5">Sin ventas todavía.</td></tr>'}</table></div></details>
+${shown ? `<details class="bloque" id="buscar" ${words.length ? 'open' : ''}><summary><h2>Buscar publicaciones</h2></summary>${finder(shown)}</details>
   <details class="bloque" id="familias" open><summary><h2>Familias de ${esc(shown.name)}</h2></summary><p><a class="boton" href="/panel/stock/exportar?cuenta=${esc(shown.id)}" download>⤓ Exportar familias</a></p>${groups.map(family).join('')}
   <details class="caja" id="copias"><summary>Copias automáticas (antes de cada cambio que borra o pisa)</summary>
     <table><tr><th>Cuándo</th><th>Motivo</th><th></th></tr>${q('SELECT id, at, reason FROM backups WHERE account=? ORDER BY id DESC LIMIT 30').all(shown.id)
       .map(b => `<tr><td>${date(b.at)}</td><td>${esc(b.reason)}</td><td><a href="/panel/stock/exportar?cuenta=${esc(shown.id)}&copia=${b.id}">Descargar</a></td></tr>`).join('') || '<tr><td colspan="3">Todavía no hay copias.</td></tr>'}</table>
     <small>Para recuperar: descargá la copia, borrá la familia que se repite y pegala en «Importar».</small></details>
   <details class="caja"><summary>Importar familias (desde una exportación o desde el editor de la PC)</summary>
-  ${form('/panel/stock/importar', hidden('cuenta', shown.id) + '<label style="display:flex">Pegá el archivo<textarea name="datos" rows="4" required style="font:12px monospace;width:100%"></textarea></label>', 'Importar')}</details></details>` : '<p class="caja">Conectá una cuenta de Mercado Libre en Ajustes.</p>'}
-${returning.length ? `<details class="bloque" id="devoluciones" open><summary><h2>Devoluciones en camino</h2></summary><div class="caja tabla"><p>Se suman al stock solas cuando Mercado Libre informa que llegaron a tu depósito. Si ya la tenés, sumala a mano.</p>
-<table><tr><th>Venta</th><th>Familia</th><th>Unidades</th><th></th></tr>${returning.map(r => `<tr><td>${esc(r.order_id)}<small>${date(r.at)}</small></td><td>${esc(r.group_name)}</td><td>+${r.units}</td>
-<td>${form('/panel/stock/devolucion', hidden('cuenta', shown.id) + hidden('venta', r.order_id), 'Ya la recibí')}</td></tr>`).join('')}</table></div></details>` : ''}
-<details class="bloque" id="dias" open><summary><h2>Descontado por día (últimos 30)</h2></summary><div class="caja tabla"><table><tr><th>Día</th><th>SKU</th><th>Familia</th><th>Unidades</th><th>Ventas</th><th>Canceladas o devueltas</th></tr>
-${days.map(d => `<tr><td>${d.day}</td><td>${esc(d.sku ?? '')}</td><td>${esc(d.group_name)}</td><td>${d.units}</td><td>${d.sales}</td><td>${d.back || ''}</td></tr>`).join('') || '<tr><td colspan="6">Sin ventas todavía.</td></tr>'}</table></div></details>
-<details class="bloque" id="ventas" open><summary><h2>Últimas ventas</h2></summary><div class="caja tabla"><table><tr><th>Hora</th><th>Venta</th><th>Familia</th><th>Unidades</th><th>Stock</th></tr>
-${last.map(s => `<tr><td>${date(s.at)}</td><td>${esc(s.order_id)}</td><td>${esc(s.group_name)}</td><td>${s.returned === 1 ? '+' : '−'}${s.units}</td><td>${s.before} → ${s.after}${s.returned === 1 ? ' (cancelada, devuelta)' : s.returned === 2 ? ' (devolución en camino)' : ''}</td></tr>`).join('') || '<tr><td colspan="5">Sin ventas todavía.</td></tr>'}</table></div></details>
+  ${form('/panel/stock/importar', hidden('cuenta', shown.id) + '<label style="display:flex">Pegá el archivo<textarea name="datos" rows="4" required style="font:12px monospace;width:100%"></textarea></label>', 'Importar')}</details></details>` : ''}
 <details class="bloque" id="respaldo"><summary><h2>Revisión de respaldo</h2></summary>${form('/panel/stock/intervalo', `${shown ? hidden('cuenta', shown.id) : ''}<label>Revisar ventas cada (minutos, 0 = sólo webhook)<input name="intervalo" type="number" min="0" max="1440" value="${esc(interval)}"></label>`, 'Guardar', 'class="caja fila"')}</details>`
   }
 
   return {
-    id: 'stock', title: 'Stock dinámico', page, route, channel,
+    id: 'stock', title: 'Stock', page, route, channel,
     webhook({ topic, account, resource }) {
       const order = /^\/orders\/(\d{1,20})$/.exec(resource)?.[1]
-      if (topic === 'orders_v2' && order) enqueue(`orden ${account}:${order}`, () => processOrder(account, order, null, true))
+      if (topic === 'orders_v2' && order) { waiting.set(`${account}:${order}`, [account, order]); enqueue('ventas', attend) }
     },
     accountRemoved: account => snapshot(account, 'antes de quitar la cuenta'),
     start() { enqueue('ronda', round).then(schedule) },

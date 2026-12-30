@@ -9,6 +9,8 @@ pdfjs.GlobalWorkerOptions.workerSrc = here('./lib/pdf.worker.mjs')
 const options = { standardFontDataUrl: here('./lib/standard_fonts/'), cMapUrl: here('./lib/cmaps/'), cMapPacked: true, wasmUrl: here('./lib/wasm/'), isEvalSupported: false }
 let pdfLib = null
 const PDFLib = async () => { if (!pdfLib) { await import('./lib/pdf-lib.min.js'); pdfLib = globalThis.PDFLib } return pdfLib }
+// Baja las bibliotecas por adelantado: así, al tocar Imprimir o Compartir, sólo se espera a Mercado Libre.
+export const warm = () => { PDFLib(); const w = new pdfjs.PDFWorker(); w.promise.finally(() => w.destroy()) }
 
 const ink = (data, p) => data[p + 3] > 20 && Math.min(data[p], data[p + 1], data[p + 2]) < 230
 

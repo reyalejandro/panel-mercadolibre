@@ -76,6 +76,22 @@ export default function etiquetas(ctx) {
     hours = hours.filter(h => Number.isInteger(h) && h >= 0 && h <= 23)
     return hours.length ? Math.min(...hours) : null
   })
+  // Drop-off de hoy, según Mercado Libre: el corte de ventas y hasta qué hora se lleva el paquete («from» en su documentación).
+  // null: la cuenta no usa drop-off; sin horas: hoy no se despacha.
+  const dropoffHours = account => remember(`dropoff:${account}:${day(now())}`, 1800000, async () => {
+    const all = (await ml(account, `/users/${account}/shipping/schedule/xd_drop_off`).catch(() => null))?.schedule
+    if (!all) return null
+    const today = all[new Date(now() - AR).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' }).toLowerCase()]
+    const hour = h => /^\d{2}:\d{2}$/.test(h ?? '') ? h : null
+    return { cutoff: hour(today?.work && today.detail?.[0]?.cutoff), until: hour(today?.work && today.detail?.[0]?.from) }
+  })
+  // Hasta cuándo se puede entregar cada envío: el límite que ya leyó Inicio o, si la venta es nueva, el de Mercado Libre.
+  async function deadline(account, id) {
+    const known = has('ventas_economia') && q('SELECT due FROM ventas_economia WHERE account=? AND shipment=? AND due > at').get(account, id)
+    if (known) return new Date(known.due).toISOString()
+    return remember(`limite:${account}:${id}`, d => d ? 86400000 : 60000, async () =>
+      (await ml(account, `/shipments/${id}/sla`).catch(() => null))?.expected_date ?? null)
+  }
   // La impresora que el vendedor eligió en Mercado Libre: con térmica, la sección arranca en 10 × 15.
   const printer = account => remember(`impresora:${account}`, 86400000, async () =>
     (await ml(account, `/users/${account}/shipping_preferences`).catch(() => null))?.thermal_printer ? 'termica' : 'a4')
@@ -84,10 +100,16 @@ export default function etiquetas(ctx) {
   function net(account, orders) {
     const rows = has('ventas_economia') ? q(`SELECT * FROM ventas_economia WHERE account=? AND complete=1 AND order_id IN (${orders.map(() => '?').join(',')})`)
       .all(account, ...orders.map(o => String(o.id))) : []
-    const known = new Map(rows.map(r => [r.order_id, (r.total - r.fee_pct - r.fee_fixed - r.fee_other - r.taxes - r.ship_seller + r.flex_comp) / 100]))
-    let value = 0, estimated = false
+    const known = new Map(rows.map(r => [r.order_id, r]))
+    let value = 0, estimated = false, shipping = false
     for (const o of orders) {
-      if (known.has(String(o.id))) { value += known.get(String(o.id)); continue }
+      const r = known.get(String(o.id))
+      if (r) {
+        value += (r.total - r.fee_pct - r.fee_fixed - r.fee_other - r.taxes) / 100
+        if (!shipping) value += (r.flex_comp - r.ship_seller) / 100 // el envío del carrito se cuenta una vez
+        shipping = true
+        continue
+      }
       estimated = true
       value += (Number(o.total_amount) || 0) - (o.order_items ?? []).reduce((t, l) => t + (Number(l.sale_fee) || 0) * (Number(l.quantity) || 0), 0)
     }
@@ -136,22 +158,23 @@ export default function etiquetas(ctx) {
       rows.push({
         shipment: g.shipment, orders: g.orders.map(o => String(o.id)), date: g.date, state,
         logistic: String(s?.logistic?.type ?? s?.logistic_type ?? ''),
-        until: s?.lead_time?.estimated_handling_limit?.date ?? s?.shipping_option?.estimated_handling_limit?.date ?? null,
+        until: ['imprimir', 'entregar'].includes(state) ? await deadline(account, g.shipment) : null,
         city: String(s?.receiver_address?.city?.name ?? s?.destination?.shipping_address?.city?.name ?? ''),
         price: Math.round(g.orders.reduce((t, o) => t + (Number(o.total_amount) || 0), 0)), net: value, estimated,
         lines: g.lines.map(l => ({ ...l, thumb: photos.get(l.item) ?? '' })),
       })
     }
-    return { rows, more: total > 500, cutoff: await flexCutoff(account), printer: await printer(account), today: day(now()) }
+    return { rows, more: total > 500, cutoff: await flexCutoff(account), dropoff: await dropoffHours(account), printer: await printer(account), today: day(now()) }
   }
 
   // Etiquetas oficiales de hasta 50 envíos en un solo pedido, en PDF o ZPL. Mercado Libre los marca como impresos al traerlos.
   async function labels(account, ids, format) {
     const list = [...new Set(ids.map(String))]
     if (!list.length || list.length > 50 || list.some(id => !/^\d{1,20}$/.test(id))) fail('Elegí entre 1 y 50 envíos')
-    for (const id of list) if (!printable(await shipment(account, id))) fail(`El envío ${id} ya no está listo para imprimir: actualizá la lista`)
+    // Con lo que ya mostró la lista alcanza: volver a leer cada envío demoraba el menú de compartir más de lo que dura el toque.
+    for (const id of list) if (!printable(memo.get(`envio:${account}:${id}`)?.value ?? await shipment(account, id))) fail(`El envío ${id} ya no está listo para imprimir: actualizá la lista`)
     const zpl = format === 'zpl'
-    const bytes = await ml(account, `/shipment_labels?shipment_ids=${list.join(',')}&response_type=${zpl ? 'zpl2' : 'pdf'}`, 'GET', undefined, undefined, true)
+    const bytes = await ml(account, `/shipment_labels?shipment_ids=${list.join(',')}&response_type=${zpl ? 'zpl2' : 'pdf'}`, 'GET', undefined, undefined, true, true)
     if (!bytes?.length || bytes.length > 20e6) fail('Mercado Libre no devolvió las etiquetas')
     const head = bytes.subarray(0, 5).toString()
     if (!zpl && head !== '%PDF-') fail('Mercado Libre no devolvió un PDF de etiquetas')
@@ -172,7 +195,7 @@ ${account ? `<div id="etiquetas" data-cuenta="${account}"><p class="caja">Cargan
   const asData = e => { throw Object.assign(e, { status: e.status ?? 400 }) }
   const mine = account => { try { return account() } catch (e) { throw Object.assign(e, { status: 404 }) } }
   return {
-    id: 'etiquetas', title: 'Ventas y etiquetas',
+    id: 'etiquetas', title: 'Etiquetas',
     page: (params, { shown }) => page(shown?.id),
     async route({ method, path, form, params, account, headers }) {
       if (method === 'GET' && path.startsWith('/panel/etiquetas/archivos/')) {

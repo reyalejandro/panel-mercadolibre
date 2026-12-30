@@ -8,12 +8,12 @@
 /* Cabecera: el corte es el dato urgente y va como rótulo grande; al lado, el resumen del período. */
 .et-cabeza{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,3fr);gap:12px;margin:8px 0 16px}
 .et-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
-.et-corte{position:relative;padding:16px 18px 16px 24px;border-radius:14px;background:linear-gradient(135deg,#2b2620,#3d3128);color:#fbf3e6;box-shadow:var(--sombra);overflow:hidden}
+.et-corte{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;position:relative;padding:16px 18px 16px 24px;border-radius:14px;background:linear-gradient(135deg,#2b2620,#3d3128);color:#fbf3e6;box-shadow:var(--sombra);overflow:hidden}
 .et-corte::before{content:"";position:absolute;left:-1px;top:12px;bottom:12px;width:8px;background:radial-gradient(circle at 0 50%,var(--fondo) 3px,transparent 3.5px) 0 0/8px 12px}
 .et-corte small,.et-kpi small{display:block;font:600 11px system-ui;letter-spacing:.08em;text-transform:uppercase}
 .et-corte small{color:#e9c9a8}
-.et-corte strong{display:block;font:800 40px/1 system-ui;letter-spacing:-.02em;margin:6px 0 4px}
-.et-corte span{font-size:14px;color:#e6d8c4}
+.et-corte strong{display:block;font:800 34px/1 system-ui;letter-spacing:-.02em;margin:6px 0 4px}
+.et-corte span{display:block;font-size:13px;color:#e6d8c4}
 .et-corte em{font-style:normal;color:#ffb27a;font-weight:700}
 .et-kpi{padding:14px 16px;border-radius:14px;background:var(--papel);border:1px solid var(--linea);box-shadow:var(--sombra)}
 .et-kpi small{color:var(--suave)}
@@ -29,6 +29,10 @@
 .et-n{font-size:12px;opacity:.75}
 .et-rango{display:inline-flex;align-items:center;gap:6px;color:var(--suave);font-size:13px}
 .et-rango input{min-height:36px}
+/* Flechas para mover el período, iguales a las de Inicio. */
+.et-mover{display:flex;align-items:center;gap:8px}.et-mover b{min-width:170px;text-align:center;font-size:15px}
+.et-mover button{flex:0 0 44px;height:44px;padding:0;border:1px solid var(--linea);border-radius:10px;background:var(--papel);color:var(--acento);font-size:26px;line-height:1;cursor:pointer}
+.et-mover button:disabled{opacity:.35;cursor:default}.et-mover button:focus-visible{outline:2px solid var(--acento)}
 .et-sep{width:1px;align-self:stretch;background:var(--linea);margin:0 4px}
 .et-contador{margin-left:auto;font-size:13px;color:var(--suave)}
 .et-aviso{margin:10px 0;font-size:14px}
@@ -103,6 +107,7 @@
   .et-venta{grid-template-columns:22px 56px minmax(0,1fr);gap:10px}.et-foto{width:56px;height:56px}
   .et-tag{grid-column:2/-1;justify-self:end}
   .et-contador{width:100%;margin:0}.et-sep{display:none}
+  .et-mover{width:100%;justify-content:center}
   .et-dock{left:0;padding:10px 16px calc(10px + env(safe-area-inset-bottom))}
   .et-formato{width:100%}.et-formato button{flex:1;justify-content:center;padding:0 6px;font-size:13px}
   .et-empuje,.et-largo{display:none}.et-boton{flex:1}.et-final{flex:1 1 100%}

@@ -30,7 +30,7 @@ GitHub ──repo en un tag fijo──▶ portal (al arrancar; copia guardada si
 
 - **Cuentas:** los tokens se guardan cifrados con AES-256-GCM en SQLite. Sólo el portal renueva: el refresh token de Mercado Libre es de uso único.
 - **Ritmo:** todas las llamadas a Mercado Libre pasan por `ml()`, con 650 ms entre consultas y reintentos ante un 429. Las urgentes (`mlUrgent`, una venta que llegó por aviso) pasan antes que el trabajo de fondo.
-- **Página:** se ve bien en el celular (cada fila de tabla pasa a ser una tarjeta). Los formularios se mandan sin recargar y el aviso de Listo o Error aparece abajo a la derecha. El orden de las secciones se cambia con **Ordenar** y se guarda en el servidor.
+- **Página:** se ve bien en el celular (cada fila de tabla pasa a ser una tarjeta). Los formularios se mandan sin recargar y el aviso de Listo o Error aparece abajo a la derecha. El orden de las secciones se cambia en Ajustes con **Ordenar secciones** y se guarda en el servidor.
 - **Seguridad:**
   - Contraseña única: el usuario puede ser cualquiera. Tras 10 intentos fallidos, esa dirección queda bloqueada 10 minutos.
   - Los formularios sólo se aceptan si vienen de la misma página (Origin).

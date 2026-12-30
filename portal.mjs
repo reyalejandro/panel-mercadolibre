@@ -304,7 +304,8 @@ export async function portal(cfg) {
   }
 
   const server = createServer({ requestTimeout: 10000, headersTimeout: 10000 }, async (req, res) => {
-    const url = new URL(req.url, origin)
+    let url
+    try { url = new URL(req.url, origin) } catch { return res.writeHead(400).end() } // «//» y parecidos: sin esto, un pedido cualquiera apagaba el panel
     const section = /^\/panel\/([a-z]{2,20})(?=\/|$)/.exec(url.pathname)?.[1]
     const block = loaded.get(section)
     const back = block ? `/panel/${section}` : '/panel/ajustes'
@@ -490,7 +491,7 @@ ${all.map(a => `<div class="fila"><b>${esc(a.name)}</b><span>${esc(a.id)}</span>
     const b = [...loaded.values()].find(x => JSON.stringify(x.source) === JSON.stringify(s))
     return `<tr><td>${b ? esc(b.title) : '<span class="aviso">sin cargar</span>'}</td>
       <td>${s.repo ? `<a href="https://github.com/${esc(s.repo)}/tree/${esc(s.ref)}/${esc(s.path ?? '')}" rel="noopener" target="_blank">${esc(s.repo)}</a><small>${esc(s.path || 'raíz')}</small>` : `carpeta ${esc(s.dir)}`}</td>
-      <td>${s.repo ? `${esc(s.ref)} <a href="/panel/ajustes?versiones=${encodeURIComponent(s.repo)}#bloques">ver versiones</a>` : 'local'}</td>
+      <td>${s.repo ? `${esc(/^[0-9a-f]{40}$/.test(s.ref) ? s.ref.slice(0, 7) : s.ref)} <a href="/panel/ajustes?versiones=${encodeURIComponent(s.repo)}#bloques">ver versiones</a>` : 'local'}</td>
       <td>${form('/panel/bloques/quitar', hidden('origen', id(s)), 'Quitar', 'class="borrar" onsubmit="return confirm(\'¿Quitar este bloque del panel? Sus datos quedan guardados.\')"')}</td></tr>`
   }).join('') || '<tr><td colspan="4">No hay bloques.</td></tr>'}</table></div>
   ${tags ? `<div class="caja"><b>Versiones de ${esc(wanted)}</b>${tags.error ? `<p class="aviso">${esc(tags.error)}</p>` : tags.length
@@ -514,7 +515,7 @@ main{max-width:1040px;margin:0 auto;padding:24px 16px 64px}h1{margin:0 0 4px}h2{
 section,.caja{background:var(--papel);border:1px solid var(--linea);border-radius:10px;padding:16px;margin:12px 0}
 .fila{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:end}form{margin:6px 0}label{display:inline-flex;flex-direction:column;font-size:13px;color:var(--suave);gap:2px}
 label.check{flex-direction:row;align-items:center;gap:6px;color:var(--tinta)}
-input,select{font:inherit;padding:6px 8px;border:1px solid var(--linea);border-radius:6px;background:var(--fondo);color:var(--tinta);min-width:0;max-width:100%}
+input,select{font:inherit;padding:6px 8px;border:1px solid var(--linea);border-radius:6px;background:var(--fondo);color:var(--tinta);min-width:0;max-width:100%;box-sizing:border-box}
 input[type=number]{width:7em}input[type=checkbox]{width:auto}
 button{font:inherit;padding:6px 12px;border-radius:6px;border:1px solid var(--acento);background:var(--acento);color:#fff;cursor:pointer}
 .borrar button,td button,button.secundario{background:none;color:var(--acento)}table{width:100%;border-collapse:collapse;margin:8px 0;font-size:14px}
@@ -566,7 +567,7 @@ a{color:var(--acento)}.aviso{color:var(--alerta)}.tabla{overflow-x:auto}p{margin
   <b>Mercado Libre</b>
   ${order().map(k => { const t = esc(loaded.get(k).title); return `<div class="seccion" data-seccion="${k}"><a href="/panel/${k}" ${active === k ? 'aria-current="page"' : ''}>${t}</a>
     <span class="mover"><button type="button" data-mover="-1" aria-label="Subir ${t}">↑</button><button type="button" data-mover="1" aria-label="Bajar ${t}">↓</button></span></div>` }).join('')}
-  <div class="pie"><a href="/panel/ajustes" ${active === 'ajustes' ? 'aria-current="page"' : ''}>Ajustes</a><button type="button" class="ordenar" aria-pressed="false">Ordenar</button></div>
+  <div class="pie"><a href="/panel/ajustes" ${active === 'ajustes' ? 'aria-current="page"' : ''}>Ajustes</a>${active === 'ajustes' ? '<button type="button" class="ordenar" aria-pressed="false">Ordenar secciones</button>' : ''}</div>
 </nav><main>
 ${content}
 </main></div><script>
@@ -583,8 +584,9 @@ function setup() {
   }
   // Recuerda qué partes dejaste abiertas o cerradas en este navegador.
   for (const d of document.querySelectorAll('details[id]')) {
-    try { const v = localStorage.getItem('abierto:' + d.id); if (v !== null) d.open = v === '1' } catch {}
-    d.addEventListener('toggle', () => { try { localStorage.setItem('abierto:' + d.id, d.open ? '1' : '0') } catch {} })
+    try { const v = localStorage.getItem('parte:' + d.id); if (v !== null) d.open = v === '1' } catch {}
+    // Con el toque y no con «toggle», que también salta al cargar la página y guardaba como elegido lo que venía abierto.
+    d.querySelector('summary')?.addEventListener('click', () => { try { localStorage.setItem('parte:' + d.id, d.open ? '0' : '1') } catch {} })
   }
   // Un enlace a una parte cerrada la abre antes de saltar.
   for (const a of document.querySelectorAll('main a[href^="#"]')) a.addEventListener('click', () => {
@@ -593,6 +595,8 @@ function setup() {
   })
 }
 setup()
+// Al llegar de otra sección a una parte cerrada (#fam-3), se abre.
+{ const t = location.hash && document.getElementById(location.hash.slice(1)); if (t?.tagName === 'DETAILS') { t.open = true; t.scrollIntoView() } }
 // Sin recargar: los formularios se mandan en segundo plano y se reemplaza sólo lo que cambió. Si algo falla, se mandan como siempre.
 const parse = async r => new DOMParser().parseFromString(await r.text(), 'text/html')
 const showToast = doc => { document.querySelector('.toast')?.remove(); const t = doc.querySelector('.toast'); if (t) document.body.append(t) }
@@ -641,7 +645,7 @@ addEventListener('popstate', () => location.reload())
 // Ordenar secciones: «Ordenar» muestra ↑ ↓ y cada cambio se guarda al instante, igual en todos los dispositivos.
 document.querySelector('.ordenar')?.addEventListener('click', e => {
   const on = e.currentTarget.getAttribute('aria-pressed') !== 'true'
-  e.currentTarget.setAttribute('aria-pressed', String(on)); e.currentTarget.textContent = on ? 'Listo' : 'Ordenar'
+  e.currentTarget.setAttribute('aria-pressed', String(on)); e.currentTarget.textContent = on ? 'Listo' : 'Ordenar secciones'
   document.querySelector('.secciones').classList.toggle('ordenando', on)
 })
 document.querySelector('.secciones')?.addEventListener('click', async e => {
