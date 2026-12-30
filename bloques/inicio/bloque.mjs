@@ -183,7 +183,9 @@ export default function inicio(ctx) {
     }
     progress = { ...progress, running: false, at: now() }
   }
-  const sync = () => background('inicio', async () => { for (const a of accounts()) await syncAccount(a.id).catch(e => log(`inicio · cuenta ${a.id} · ${e.message}`)) })
+  let syncing = null
+  const sync = () => syncing ??= background('inicio', async () => { for (const a of accounts()) await syncAccount(a.id).catch(e => log(`inicio · cuenta ${a.id} · ${e.message}`)) })
+    .finally(() => { syncing = null })
   let timer = null, stopped = false
   const every = () => { if (!stopped) timer = setTimeout(() => sync().then(every), 15 * 60000) }
 
@@ -262,8 +264,9 @@ export default function inicio(ctx) {
     const monthStart = ms => Date.parse(ymd(ms).slice(0, 7) + '-01T00:00:00-03:00')
     const preset = params.get('periodo') ?? '30'
     const parsed = s => /^\d{4}-\d{2}-\d{2}$/.test(s ?? '') ? Date.parse(s + 'T00:00:00-03:00') : NaN
-    const custom = [parsed(params.get('desde')), parsed(params.get('hasta'))]
-    if (preset === 'rango' && custom.every(Number.isFinite) && custom[0] <= custom[1]) return { key: 'rango', from: custom[0], to: custom[1] + D, label: `${ymd(custom[0])} a ${ymd(custom[1])}` }
+    // Con una sola fecha es ese día; al revés, se ordenan.
+    const custom = [parsed(params.get('desde')), parsed(params.get('hasta'))].filter(Number.isFinite).sort((a, b) => a - b)
+    if (preset === 'rango' && custom.length) return { key: 'rango', from: custom[0], to: custom.at(-1) + D, label: `${ymd(custom[0])} a ${ymd(custom.at(-1))}` }
     if (preset === 'hoy') return { key: 'hoy', from: today, to: now() + 1, label: 'hoy' }
     if (preset === '7') return { key: '7', from: today - 6 * D, to: now() + 1, label: 'los últimos 7 días' }
     if (preset === 'mes') return { key: 'mes', from: monthStart(now()), to: now() + 1, label: 'este mes' }
@@ -398,7 +401,6 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
     }
     if (method !== 'POST') return null
     switch (path) {
-      case '/panel/inicio/actualizar': sync(); return { ok: 'Actualizando los datos de Mercado Libre en segundo plano' }
       case '/panel/inicio/costos': {
         tx(() => {
           for (const c of q('SELECT id FROM costos').all()) {
@@ -454,7 +456,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
   // ---- Página
   async function page(params, { accounts: all, shown }) {
     if (!shown) return '<h1>Inicio</h1><p class="caja">Conectá una cuenta de Mercado Libre en Ajustes.</p>'
-    if (!progress.at && !progress.running) sync()
+    if (now() - progress.at > 5 * 60000) sync() // con la página abierta, los datos nunca tienen más de unos minutos
     const view = ['envios', 'paquetes', 'ganancia', 'costos'].includes(params.get('ver')) ? params.get('ver') : 'resumen'
     const p = period(params)
     const kinds = ['flex', 'dropoff'].filter(k => params.get('log') ? params.getAll('log').includes(k) : true)
@@ -481,7 +483,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
     <input type="date" name="desde" aria-label="Desde" value="${esc(params.get('desde') ?? '')}" ${p.key === 'rango' ? '' : 'hidden'}><input type="date" name="hasta" aria-label="Hasta" value="${esc(params.get('hasta') ?? '')}" ${p.key === 'rango' ? '' : 'hidden'}>
     ${view === 'paquetes' ? groupSelect(groupOf(params), 'aria-label="Agrupar"') : ''}<button class="secundario">Ver</button></form>`}
 </div>
-<div class="ini-estado">${esc(status)}${e.pending ? ` · ${e.pending} venta(s) todavía sin el detalle de cargos` : ''} <form method="post" action="/panel/inicio/actualizar" class="ini-en-linea">${hidden('cuenta', shown.id)}<button class="secundario">Actualizar</button></form></div>`
+<div class="ini-estado">${esc(status)}${e.pending ? ` · ${e.pending} venta(s) todavía sin el detalle de cargos` : ''} · se actualiza solo</div>${view === 'costos' ? '' : REFRESH}`
 
     if (view === 'resumen') {
       // Lo de stock (familias, ventas descontadas) sólo si está el bloque de stock.
@@ -567,14 +569,14 @@ ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[
       const unknown = list.filter(k => k.items.some(i => i.packs === undefined)).length
       return head + `
 <section class="ini-cifras">
-  <div class="ini-real"><span>Costo de los paquetes</span><b>${money(cost(list))}</b><small>desde el ${dayMonth.format(first)}</small></div>
+  <div class="ini-real"><span>Costo de los paquetes</span><b>${money(cost(list))}</b><small>${p.key === 'rango' ? `del ${dayMonth.format(p.from)} al ${dayMonth.format(p.to - 1)}` : `desde el ${dayMonth.format(first)}`}</small></div>
   <div><span>Paquetes</span><b>${list.length}</b></div>
   <div><span>Promedio por paquete</span><b>${money(list.length ? cost(list) / list.length : 0)}</b></div>
 </section>
 <form method="post" action="/panel/inicio/pano" class="ini-filtros">${['cuenta', 'periodo', 'desde', 'hasta', 'agrupar'].map(k => k === 'cuenta' ? hidden(k, shown.id) : params.get(k) ? hidden(k, params.get(k)) : '').join('')}
   <label>Costo por paño ($)${input('costo_pano', padCost(), '0')}</label><button>Guardar</button></form>
 <p class="ini-nota">Lo que te cuesta la mercadería, sin embalaje ni envío. Cada paquete cuenta el día que sale, no el que se compró.${unknown ? ` <span class="aviso">${count(unknown)} con productos sin costo: <a data-swap href="${esc(keep({ ver: 'costos' }))}">cargalo en Costos</a>.</span>` : ''}</p>
-<section class="ini-panel">${[...groups].map(([name, ks], i) => `<details class="ini-vuelven" ${i ? '' : 'open'}><summary><b>${esc(name)}</b> · ${count(ks.length)} · <b>${costText(ks)}</b></summary>
+<section class="ini-panel">${[...groups].map(([name, ks], i) => `<details class="ini-vuelven" ${i && p.key !== 'rango' ? '' : 'open'}><summary><b>${esc(name)}</b> · ${count(ks.length)} · <b>${costText(ks)}</b></summary>
 <div class="tabla"><table><tr><th>Paquete</th><th>Cálculo</th><th>Costo</th></tr>${ks.map(k => `<tr><td>${k.items.map(l => esc(l.title)).join('<br>')}<small>Comprado ${esc(date(k.at))} · ${{ flex: 'Flex', dropoff: 'Drop-off', full: 'Full' }[k.kind] ?? 'Sin envío'}${k.out ? '' : ' · todavía no salió'}</small></td>
   <td>${k.items.map(l => l.packs === undefined ? 'sin costo' : `${l.packs} × ${money(l.unitCost)}`).join('<br>')}</td><td><b>${costText([k])}</b></td></tr>`).join('')}</table></div></details>`).join('') || '<p>Sin paquetes en este período.</p>'}</section>`
     }
@@ -647,14 +649,36 @@ ${unknown.length ? `<h3>Localidades sin zona</h3><p class="ini-nota">Elegí la z
   }
 }
 
+// La página se vuelve a leer sola cada minuto y al volver a la app, sin perder el lugar ni lo que está desplegado. Espera si se está usando un campo.
+// El código corre una sola vez, al entrar a Inicio; en Costos no hay marca y no toca el formulario.
+const REFRESH = `<script data-solo>(() => {
+  let touched = 0
+  for (const type of ['input', 'focusin']) document.addEventListener(type, e => { if (e.target.closest('main input, main select')) touched = Date.now() })
+  const name = d => d.querySelector('summary b, summary h2')?.textContent
+  async function refresh() {
+    const url = location.href
+    if (document.hidden || !document.querySelector('main [data-solo]') || Date.now() - touched < 60000) return
+    const r = await fetch(url).catch(() => null)
+    const next = r?.ok && new DOMParser().parseFromString(await r.text(), 'text/html').querySelector('main')
+    const main = document.querySelector('main')
+    if (!next || location.href !== url || Date.now() - touched < 60000) return
+    const open = new Map([...main.querySelectorAll('details')].map(d => [name(d), d.open]))
+    for (const d of next.querySelectorAll('details')) if (open.has(name(d))) d.open = open.get(name(d))
+    const y = scrollY
+    main.replaceWith(next); setup(); scrollTo(0, y)
+    document.dispatchEvent(new Event('panel:cambio'))
+  }
+  setInterval(refresh, 60000)
+  document.addEventListener('visibilitychange', refresh)
+})()</script>`
+
 const CSS = `.ini-barra{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin:8px 0}
 .ini-vistas,.ini-modo{display:inline-flex;border:1px solid var(--linea);border-radius:10px;overflow:hidden;background:var(--papel)}
 .ini-vistas a,.ini-modo a{padding:9px 16px;color:var(--suave);text-decoration:none;font-size:14px;transition:background .15s,color .15s}
 .ini-vistas a:hover,.ini-modo a:hover{color:var(--tinta)}.ini-vistas a[aria-current],.ini-modo a[aria-current]{background:var(--acento);color:#fff}
 .ini-vistas a:focus-visible,.ini-modo a:focus-visible{outline:2px solid var(--acento);outline-offset:-2px}
 .ini-periodo{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0}.ini-periodo select,.ini-periodo input{min-height:38px}
-.ini-estado{color:var(--suave);font-size:13px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0 12px}.ini-en-linea{display:inline;margin:0}
-.ini-estado button{padding:2px 10px;font-size:13px}
+.ini-estado{color:var(--suave);font-size:13px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0 12px}
 .ini-cifras{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;background:none;border:0;padding:0;margin:12px 0}
 .ini-cifras>div{background:var(--papel);border:1px solid var(--linea);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:2px}
 .ini-cifras span{font-size:13px;color:var(--suave)}.ini-cifras b{font-size:28px;line-height:1.15;font-variant-numeric:tabular-nums;letter-spacing:-.01em}

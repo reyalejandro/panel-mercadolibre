@@ -1245,6 +1245,9 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     assert.match(dias[1], /^lunes 23\/11 · 1 paquete · \$21\.600 .*1 × \$3\.600 5 × \$3\.600/)
     assert.match(dias[2], /^sábado 21\/11 · 1 paquete · sin costo /)
     assert.deepEqual((await paquetes({ periodo: 'hoy' })).map(x => x.slice(0, 11)), ['lunes 23/11'], 'hoy: sólo lo que sale hoy, aunque se haya vendido antes')
+    assert.equal((await paquetes({ periodo: 'rango', desde: '2026-11-21', hasta: '2026-11-23' })).length, 2, 'un rango trae todos sus días')
+    assert.equal((await paquetes({ periodo: 'rango', desde: '2026-11-23', hasta: '2026-11-21' })).length, 2, 'al revés, se ordena')
+    assert.equal((await paquetes({ periodo: 'rango', desde: '', hasta: '2026-11-21' })).length, 1, 'con una sola fecha, ese día')
     assert.match((await paquetes({ periodo: '30', agrupar: 'semana' }))[0], /^semana del 23\/11 · 2 paquetes · \$28\.800/)
     assert.match((await paquetes({ periodo: '30', agrupar: 'mes' }))[0], /^noviembre de 2026 · 3 paquetes · \$28\.800/)
     // Costo por paño: la familia que dice cuántos paños trae se calcula sola, y cambiar el monto la actualiza. Vacío: vuelve al costo fijo.

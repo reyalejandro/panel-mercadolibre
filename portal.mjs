@@ -595,13 +595,21 @@ setup()
 // Sin recargar: los formularios se mandan en segundo plano y se reemplaza sólo lo que cambió. Si algo falla, se mandan como siempre.
 const parse = async r => new DOMParser().parseFromString(await r.text(), 'text/html')
 const showToast = doc => { document.querySelector('.toast')?.remove(); const t = doc.querySelector('.toast'); if (t) document.body.append(t) }
+function swap(doc) {
+  const next = doc.querySelector('main')
+  if (!next) throw new Error('La respuesta no es una página del panel')
+  document.querySelector('main').replaceWith(next)
+  setup()
+}
 async function search(f) {
   const url = new URL(f.action, location).pathname + '?' + new URLSearchParams(new FormData(f))
   const doc = await parse(await fetch(url))
-  const id = 'resultados-' + f.elements.cuenta.value
-  document.getElementById(id)?.replaceWith(doc.getElementById(id))
+  // Un buscador cambia sólo sus resultados; un filtro sin lista propia (período, agrupar) cambia la página entera.
+  const id = 'resultados-' + f.elements.cuenta?.value, results = document.getElementById(id), next = doc.getElementById(id)
+  results && next ? results.replaceWith(next) : swap(doc)
   history.replaceState(null, '', url)
   showToast(doc)
+  if (!results) document.dispatchEvent(new Event('panel:cambio'))
 }
 document.addEventListener('submit', async e => {
   const f = e.target
@@ -610,10 +618,9 @@ document.addEventListener('submit', async e => {
   f.setAttribute('aria-busy', 'true')
   try {
     if (f.method === 'get') return await search(f)
-    const doc = await parse(await fetch(e.submitter?.formAction || f.action, { method: 'POST', body: new URLSearchParams(new FormData(f, e.submitter)) }))
+    const doc = await parse(await fetch(e.submitter?.getAttribute('formaction') || f.action, { method: 'POST', body: new URLSearchParams(new FormData(f, e.submitter)) }))
     const y = scrollY
-    document.querySelector('main').replaceWith(doc.querySelector('main'))
-    setup(); scrollTo(0, y); showToast(doc)
+    swap(doc); scrollTo(0, y); showToast(doc)
     document.dispatchEvent(new Event('panel:cambio'))
   } catch { f.submit() } finally { f.removeAttribute('aria-busy') }
 })
@@ -624,8 +631,8 @@ document.addEventListener('click', async e => {
   e.preventDefault()
   try {
     const doc = await parse(await fetch(a.href))
-    document.querySelector('main').replaceWith(doc.querySelector('main'))
-    history.pushState(null, '', a.href); setup()
+    swap(doc)
+    history.pushState(null, '', a.href)
     document.dispatchEvent(new Event('panel:cambio'))
   } catch { location.href = a.href }
 })
@@ -648,7 +655,7 @@ document.querySelector('.secciones')?.addEventListener('click', async e => {
 // La búsqueda filtra mientras escribís.
 let typing
 document.addEventListener('input', e => {
-  if (e.target.name !== 'q' || !e.target.form) return
+  if (e.target.name !== 'q' || !e.target.form || !document.querySelector('[id^="resultados-"]')) return
   clearTimeout(typing)
   typing = setTimeout(() => search(e.target.form).catch(() => {}), 250)
 })
