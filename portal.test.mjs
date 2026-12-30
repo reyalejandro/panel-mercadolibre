@@ -147,7 +147,10 @@ function fakeMercadoLibre() {
     if (shipment) return json({ id: Number(shipment), sender_id: 7, mode: 'me2', logistic_type: 'drop_off', status: state.shipments[shipment] ?? 'ready_to_ship',
       substatus: state.substatus?.[shipment] ?? 'ready_to_print', logistic: { type: state.logistic?.[shipment] ?? 'drop_off' },
       destination: { shipping_address: { city: { name: state.city?.[shipment] ?? 'Lanús' }, state: { name: 'Buenos Aires' } } },
-      receiver_address: { receiver_name: state.receiver?.[shipment] ?? 'Sin Nombre' } })
+      receiver_address: { receiver_name: state.receiver?.[shipment] ?? 'Sin Nombre' }, ...state.sent?.[shipment] })
+    // Límite de despacho: el de Mercado Libre, que ya salta fines de semana y feriados.
+    const sla = /^\/shipments\/(\d+)\/sla$/.exec(url.pathname)?.[1]
+    if (sla) return json({ expected_date: state.due?.[sla] ?? null })
     const costs = /^\/shipments\/(\d+)\/costs$/.exec(url.pathname)?.[1]
     if (costs) return state.costs?.[costs] ? json(state.costs[costs]) : json({}, 404)
     if (url.pathname === '/post-purchase/v1/claims/search') return json({ data: state.claims?.[url.searchParams.get('order_id')] ?? [] })
@@ -1225,6 +1228,26 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     const costos = await (await panel('/panel/inicio?cuenta=7&ver=costos')).text()
     assert.match(costos, /Villa Desconocida/)
     assert.doesNotMatch(costos, /name="nombre_4"/, 'un gasto sin nombre se borra')
+
+    // Paquetes: el costo de cada uno, contado el día que sale. 501 se vendió el viernes 20 a la noche y salió el lunes 23; 505 va en el
+    // mismo paquete; 502 (del 23) todavía no salió y vence el 24 (feriado mediante, lo dice Mercado Libre); 503 no tiene costo cargado.
+    Object.assign(ml.orders, { 505: { ...order(505, 3000, 951, 'MLA1', 1), buyer: { id: 9, nickname: 'COMPRA9' } } })
+    ml.search = [501, 502, 503, 504, 505]
+    ml.sent = { 951: { status_history: { date_shipped: '2026-11-23T10:00:00-04:00' } },
+      953: { status_history: { date_shipped: '2026-11-23T23:58:00-04:00' }, substatus_history: [{ substatus: 'dropped_off', date: '2026-11-21T10:00:00-04:00' }] } }
+    ml.due = { 952: '2026-11-24T16:00:00-03:00' }
+    await inicio.sync()
+    const paquetes = async extra => (await (await panel('/panel/inicio?' + new URLSearchParams({ cuenta: '7', ver: 'paquetes', ...extra }))).text())
+      .match(/<details class="ini-vuelven"[\s\S]*?<\/details>/g)?.map(x => x.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) ?? []
+    const dias = await paquetes({ periodo: '30' })
+    assert.equal(dias.length, 3)
+    assert.match(dias[0], /^martes 24\/11 · 1 paquete · \$7\.200 .*todavía no salió 2 × \$3\.600/)
+    assert.match(dias[1], /^lunes 23\/11 · 1 paquete · \$21\.600 .*1 × \$3\.600 5 × \$3\.600/)
+    assert.match(dias[2], /^sábado 21\/11 · 1 paquete · sin costo /)
+    assert.deepEqual((await paquetes({ periodo: 'hoy' })).map(x => x.slice(0, 11)), ['lunes 23/11'], 'hoy: sólo lo que sale hoy, aunque se haya vendido antes')
+    assert.match((await paquetes({ periodo: '30', agrupar: 'semana' }))[0], /^semana del 23\/11 · 2 paquetes · \$28\.800/)
+    assert.match((await paquetes({ periodo: '30', agrupar: 'mes' }))[0], /^noviembre de 2026 · 3 paquetes · \$28\.800/)
+    delete ml.orders[505]; ml.search = [501, 502, 503, 504]
 
     // Una localidad nueva se asigna una vez: Flex debajo del umbral cobra el 100 % del envío de Mercado Libre.
     await panel('/panel/inicio/envios', { cuenta: '7', 'tarifa_CABA': '5.233', 'tarifa_GBA 1': '8.250', 'tarifa_GBA 2': '9.665', 'tarifa_GBA 3': '11.062', 'zona:Villa Desconocida': 'GBA 2' })

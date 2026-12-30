@@ -21,6 +21,10 @@ export default function inicio(ctx) {
     CREATE TABLE IF NOT EXISTS cargos_cuenta(account TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, name TEXT NOT NULL, amount INTEGER NOT NULL, PRIMARY KEY(account, id));
   `)
   const q = sql => db.prepare(sql)
+  // Cuándo salió cada paquete (sent) y hasta cuándo hay que despacharlo (due).
+  for (const column of ['sent', 'due']) {
+    if (!q("SELECT 1 FROM pragma_table_info('ventas_economia') WHERE name=?").get(column)) db.exec(`ALTER TABLE ventas_economia ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`)
+  }
   const has = table => !!q("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)
   const cents = v => Math.round((Number(v) || 0) * 100)
   const money = c => (c < 0 ? '−$' : '$') + Math.abs(Math.round(c / 100)).toLocaleString('es-AR')
@@ -132,6 +136,16 @@ export default function inicio(ctx) {
         progress.done++
       }
     }
+    // Día en que sale cada paquete: el escaneo en el punto de despacho (drop-off) o la salida a la calle (Flex). Mientras no salga, el
+    // límite que da Mercado Libre, que ya cuenta el horario de corte, los fines de semana y los feriados.
+    for (const { shipment } of q(`SELECT DISTINCT shipment FROM ventas_economia WHERE account=? AND shipment<>'' AND sent=0 AND status IN ('paid','partially_refunded')
+      AND (due=0 OR at > ?) ORDER BY at DESC`).all(account, now() - 15 * 86400000)) {
+      const ship = await ml(account, `/shipments/${shipment}`).catch(e => e.http === 404 ? {} : null)
+      if (!ship) continue
+      const sent = Date.parse((ship.substatus_history ?? []).find(h => h.substatus === 'dropped_off')?.date ?? ship.status_history?.date_shipped) || 0
+      const sla = sent ? null : await ml(account, `/shipments/${shipment}/sla`).catch(() => null)
+      q('UPDATE ventas_economia SET sent=?, due=COALESCE(?, NULLIF(due, 0), at) WHERE account=? AND shipment=?').run(sent, Date.parse(sla?.expected_date) || null, account, shipment)
+    }
     // Nombre de quien volvió a comprar: el destinatario de su último envío (la venta sólo trae el apodo). Una consulta por comprador.
     const unnamed = q(`SELECT c.buyer, MAX(c.shipment) AS shipment FROM compras c LEFT JOIN compradores n ON n.account=c.account AND n.buyer=c.buyer
       WHERE c.account=? AND c.buyer<>'' AND c.shipment<>'' AND n.buyer IS NULL AND c.status IN ('paid','partially_refunded')
@@ -207,7 +221,7 @@ export default function inicio(ctx) {
         const f = families.get(`${i.item}:${i.variation}`)
         const c = f && unitCost.get(f.group_id)
         if (c === undefined || c === null) known = false
-        else cogs += i.qty * f.factor * c
+        else { i.packs = i.qty * f.factor; i.unitCost = c; cogs += i.packs * c }
       }
       if (!known) missingCost++
       return { ...r, kind, ship, fixy, mlPays, zone, estimated, cogs, known }
@@ -254,6 +268,28 @@ export default function inicio(ctx) {
     return { key: '30', from: today - 29 * D, to: now() + 1, label: 'los últimos 30 días' }
   }
 
+  // ---- Paquetes: el costo de la mercadería de cada uno (un carrito es un paquete), contado el día que sale y no el que se compró.
+  // Lo comprado después del corte, en fin de semana o en feriado cae en el día hábil en que se despacha.
+  function packages(account, from, to) {
+    const byShipment = new Map()
+    // ponytail: busca ventas de hasta 30 días antes; un paquete que tarda más en salir no aparece.
+    for (const s of economics(account, from - 30 * D, to).sales) {
+      const day = dayStart(s.sent || s.due || s.at)
+      if (day < from || day >= to) continue
+      const key = s.shipment || s.order_id
+      const k = byShipment.get(key) ?? { day, at: s.at, kind: s.kind, out: !!s.sent || !s.shipment, orders: [], items: [], cost: 0 }
+      k.orders.push(s.order_id); k.items.push(...s.items); k.cost += s.cogs
+      byShipment.set(key, k)
+    }
+    return [...byShipment.values()].sort((a, b) => b.day - a.day || b.at - a.at)
+  }
+  // Agrupar por día, semana (desde el lunes) o mes.
+  const GROUPS = { dia: 'día', semana: 'semana', mes: 'mes' }
+  const groupOf = params => GROUPS[params.get('agrupar')] ? params.get('agrupar') : 'dia'
+  const monday = ms => dayStart(ms) - ((new Date(ms - 3 * 3600000).getUTCDay() + 6) % 7) * D
+  const bucket = (group, ms) => group === 'mes' ? monthYear.format(ms) : group === 'semana' ? 'semana del ' + dayMonth.format(monday(ms)) : dayMonth.format(ms)
+  const groupSelect = (group, attrs = '') => `<select name="agrupar" ${attrs}>${Object.entries(GROUPS).map(([k, t]) => `<option value="${k}" ${group === k ? 'selected' : ''}>por ${t}</option>`).join('')}</select>`
+
   // ---- Quienes volvieron a comprar: compras por comprador (un carrito es una compra), agrupadas por cantidad de compras.
   const daysBetween = (a, b) => Math.round((dayStart(b) - dayStart(a)) / D)
   // Sólo cuentan las compras dentro de [from, to): «volvieron» es comprar más de una vez en ese lapso.
@@ -277,6 +313,7 @@ export default function inicio(ctx) {
 
   const fullDate = new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', day: '2-digit', month: '2-digit', year: '2-digit' })
   const monthYear = new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', month: 'long', year: 'numeric' })
+  const weekday = new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', weekday: 'long' })
   const gapText = d => d === 0 ? 'mismo día' : d === 1 ? '1 día' : `${d} días`
   // Filtro propio de la sección: todo, un año, un mes, una semana (ISO, de lunes a domingo) o un rango de fechas.
   function returningWindow(params) {
@@ -406,7 +443,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
   async function page(params, { accounts: all, shown }) {
     if (!shown) return '<h1>Inicio</h1><p class="caja">Conectá una cuenta de Mercado Libre en Ajustes.</p>'
     if (!progress.at && !progress.running) sync()
-    const view = ['envios', 'ganancia', 'costos'].includes(params.get('ver')) ? params.get('ver') : 'resumen'
+    const view = ['envios', 'paquetes', 'ganancia', 'costos'].includes(params.get('ver')) ? params.get('ver') : 'resumen'
     const p = period(params)
     const kinds = ['flex', 'dropoff'].filter(k => params.get('log') ? params.getAll('log').includes(k) : true)
     const e = economics(shown.id, p.from, p.to, { search: params.get('q') ?? '', kinds })
@@ -420,7 +457,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
     }
     const hidden = (name, value) => `<input type="hidden" name="${name}" value="${esc(value)}">`
     const change = (c, b) => !b ? '' : `<span class="ini-cambio ${c >= b ? 'sube' : 'baja'}">${c >= b ? '▲' : '▼'} ${Math.round(Math.abs(c - b) / Math.abs(b) * 100)} %</span>`
-    const tabs = [['resumen', 'Resumen'], ['envios', 'Envíos'], ['ganancia', 'Ganancia'], ['costos', 'Costos']]
+    const tabs = [['resumen', 'Resumen'], ['envios', 'Envíos'], ['paquetes', 'Paquetes'], ['ganancia', 'Ganancia'], ['costos', 'Costos']]
     const periods = [['hoy', 'Hoy'], ['7', '7 días'], ['30', '30 días'], ['mes', 'Este mes'], ['anterior', 'Mes pasado']]
     const status = progress.running ? `Actualizando ventas: ${progress.done} de ${progress.total}` : progress.at ? `Datos de Mercado Libre al ${date(progress.at)}` : 'Leyendo ventas de Mercado Libre…'
     const head = `<style>${CSS}</style><h1>Inicio</h1>
@@ -429,7 +466,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
   ${view === 'costos' ? '' : `<form method="get" action="/panel/inicio" class="ini-periodo">${hidden('cuenta', shown.id)}${hidden('ver', view)}
     <select name="periodo" aria-label="Período" onchange="this.form.desde.hidden=this.form.hasta.hidden=this.value!=='rango'">${[...periods, ['rango', 'Elegir fechas…']].map(([k, t]) => `<option value="${k}" ${p.key === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
     <input type="date" name="desde" aria-label="Desde" value="${esc(params.get('desde') ?? '')}" ${p.key === 'rango' ? '' : 'hidden'}><input type="date" name="hasta" aria-label="Hasta" value="${esc(params.get('hasta') ?? '')}" ${p.key === 'rango' ? '' : 'hidden'}>
-    <button class="secundario">Ver</button></form>`}
+    ${view === 'paquetes' ? groupSelect(groupOf(params), 'aria-label="Agrupar"') : ''}<button class="secundario">Ver</button></form>`}
 </div>
 <div class="ini-estado">${esc(status)}${e.pending ? ` · ${e.pending} venta(s) todavía sin el detalle de cargos` : ''} <form method="post" action="/panel/inicio/actualizar" class="ini-en-linea">${hidden('cuenta', shown.id)}<button class="secundario">Actualizar</button></form></div>`
 
@@ -472,17 +509,11 @@ ${returningSection(shown.id, params)}`
     }
 
     if (view === 'envios') {
-      const group = ['dia', 'semana', 'mes'].includes(params.get('agrupar')) ? params.get('agrupar') : 'dia'
-      const bucket = ms => {
-        const d = new Date(ms - 3 * 3600000)
-        if (group === 'mes') return d.toISOString().slice(0, 7)
-        if (group === 'semana') { const monday = dayStart(ms) - ((d.getUTCDay() + 6) % 7) * D; return 'semana del ' + dayMonth.format(monday) }
-        return dayMonth.format(ms)
-      }
+      const group = groupOf(params)
       const list = e.shown.filter(s => s.kind === 'flex' || s.kind === 'dropoff')
       const groups = new Map()
       for (const s of list) {
-        const k = bucket(s.at), g = groups.get(k) ?? { n: 0, ml: 0, fixy: 0, pays: 0, real: 0 }
+        const k = bucket(group, s.at), g = groups.get(k) ?? { n: 0, ml: 0, fixy: 0, pays: 0, real: 0 }
         g.n++; g.ml += s.ship_seller; g.fixy += s.fixy; g.pays += s.mlPays; g.real += s.ship
         groups.set(k, g)
       }
@@ -493,7 +524,7 @@ ${returningSection(shown.id, params)}`
   <label class="ini-buscar">Buscar<input name="q" value="${esc(params.get('q') ?? '')}" placeholder="producto o número de venta" autocomplete="off"></label>
   <label class="check"><input type="checkbox" name="log" value="flex" ${kinds.includes('flex') ? 'checked' : ''}> Flex</label>
   <label class="check"><input type="checkbox" name="log" value="dropoff" ${kinds.includes('dropoff') ? 'checked' : ''}> Drop-off</label>
-  <label>Agrupar<select name="agrupar">${[['dia', 'por día'], ['semana', 'por semana'], ['mes', 'por mes']].map(([k, t]) => `<option value="${k}" ${group === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+  <label>Agrupar${groupSelect(group)}</label>
   <button class="secundario">Filtrar</button></form>
 <section class="ini-cifras">
   <div class="ini-real"><span>Gastado en envíos</span><b>${money(total)}</b><small>${list.length} envío(s) · ${esc(p.label)}</small></div>
@@ -501,13 +532,36 @@ ${returningSection(shown.id, params)}`
   <div><span>Drop-off</span><b>${money(drop.reduce((t, s) => t + s.ship, 0))}</b><small>${drop.length} envío(s)</small></div>
   <div><span>Promedio por envío</span><b>${money(list.length ? total / list.length : 0)}</b><small>${pct(total, e.revenue)} de lo facturado</small></div>
 </section>
-<section class="ini-panel"><h2>Por ${{ dia: 'día', semana: 'semana', mes: 'mes' }[group]}</h2><div class="tabla"><table><tr><th>Período</th><th>Envíos</th><th>Cobra Mercado Libre</th><th>Cobra Fixy</th><th>Paga Mercado Libre</th><th>Costo real</th></tr>
+<section class="ini-panel"><h2>Por ${GROUPS[group]}</h2><div class="tabla"><table><tr><th>Período</th><th>Envíos</th><th>Cobra Mercado Libre</th><th>Cobra Fixy</th><th>Paga Mercado Libre</th><th>Costo real</th></tr>
 ${[...groups].map(([k, g]) => `<tr><td>${esc(k)}</td><td>${g.n}</td><td>${money(g.ml)}</td><td>${money(g.fixy)}</td><td>${money(g.pays)}</td><td><b>${money(g.real)}</b></td></tr>`).join('') || '<tr><td colspan="6">Sin envíos en este período.</td></tr>'}</table></div></section>
 <details class="ini-panel" id="ini-detalle"><summary><h2>Cada envío</h2></summary><div class="tabla"><table><tr><th>Fecha</th><th>Venta</th><th>Tipo</th><th>Cálculo</th><th>Costo real</th></tr>
 ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[0]?.title ?? '')}<small>${esc(s.order_id)} · ${money(s.total)}</small></td>
   <td>${s.kind === 'flex' ? `Flex<small>${esc(s.zone ?? 'zona sin elegir')} · ${esc(s.city)}</small>` : 'Drop-off'}</td>
   <td><small>${s.kind === 'flex' ? `Fixy ${money(s.fixy)} − Mercado Libre ${money(s.mlPays)}${s.estimated ? ' (estimado)' : ''}${s.ship_seller ? ` + cargo ${money(s.ship_seller)}` : ''}` : `Mercado Libre cobra ${money(s.ship_seller)} (lista ${money(s.ship_list)})`}</small></td>
   <td><b>${money(s.ship)}</b></td></tr>`).join('') || '<tr><td colspan="5">Sin envíos.</td></tr>'}</table></div></details>`
+    }
+
+    if (view === 'paquetes') {
+      const group = groupOf(params)
+      // Con «7 días» o «30 días», la primera semana o el primer mes se muestran enteros. Salvo en un período cerrado, se ve también lo que sale mañana.
+      const first = !['7', '30'].includes(p.key) || group === 'dia' ? p.from : group === 'semana' ? monday(p.from) : Date.parse(ymdAR(p.from).slice(0, 7) + '-01T00:00:00-03:00')
+      const list = packages(shown.id, first, ['7', '30', 'mes'].includes(p.key) ? Number.MAX_SAFE_INTEGER : dayStart(p.to - 1) + D)
+      const groups = new Map()
+      for (const k of list) { const name = (group === 'dia' ? weekday.format(k.day) + ' ' : '') + bucket(group, k.day); groups.set(name, [...(groups.get(name) ?? []), k]) }
+      const cost = ks => ks.reduce((t, k) => t + k.cost, 0)
+      const costText = ks => ks.some(k => k.cost) ? money(cost(ks)) : 'sin costo'
+      const count = n => `${n} paquete${n === 1 ? '' : 's'}`
+      const unknown = list.filter(k => k.items.some(i => i.packs === undefined)).length
+      return head + `
+<section class="ini-cifras">
+  <div class="ini-real"><span>Costo de los paquetes</span><b>${money(cost(list))}</b><small>desde el ${dayMonth.format(first)}</small></div>
+  <div><span>Paquetes</span><b>${list.length}</b></div>
+  <div><span>Promedio por paquete</span><b>${money(list.length ? cost(list) / list.length : 0)}</b></div>
+</section>
+<p class="ini-nota">Lo que te cuesta la mercadería, sin embalaje ni envío. Cada paquete cuenta el día que sale, no el que se compró.${unknown ? ` <span class="aviso">${count(unknown)} con productos sin costo: <a data-swap href="${esc(keep({ ver: 'costos' }))}">cargalo en Costos</a>.</span>` : ''}</p>
+<section class="ini-panel">${[...groups].map(([name, ks], i) => `<details class="ini-vuelven" ${i ? '' : 'open'}><summary><b>${esc(name)}</b> · ${count(ks.length)} · <b>${costText(ks)}</b></summary>
+<div class="tabla"><table><tr><th>Paquete</th><th>Cálculo</th><th>Costo</th></tr>${ks.map(k => `<tr><td>${k.items.map(l => esc(l.title)).join('<br>')}<small>Comprado ${esc(date(k.at))} · ${{ flex: 'Flex', dropoff: 'Drop-off', full: 'Full' }[k.kind] ?? 'Sin envío'}${k.out ? '' : ' · todavía no salió'}</small></td>
+  <td>${k.items.map(l => l.packs === undefined ? 'sin costo' : `${l.packs} × ${money(l.unitCost)}`).join('<br>')}</td><td><b>${costText([k])}</b></td></tr>`).join('')}</table></div></details>`).join('') || '<p>Sin paquetes en este período.</p>'}</section>`
     }
 
     if (view === 'ganancia') {
