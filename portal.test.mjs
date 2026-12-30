@@ -158,7 +158,10 @@ function fakeMercadoLibre() {
     if (claim) return state.returns?.[claim] ? json(state.returns[claim]) : json({}, 404)
     // Flex de la cuenta: suscripción y corte de 13 h entre semana, 12 h el fin de semana; impresora térmica elegida.
     if (url.pathname === '/flex/sites/MLA/users/7/subscriptions/v1') return json([{ mode: 'FLEX', status: 'in', service_id: 55, configuration: { set: { coverage: { capabilities: { cutoff_by_zone: false } } } } }])
-    if (url.pathname === '/flex/sites/MLA/users/7/services/55/configurations/delivery-ranges/v1') return json({ delivery_ranges: { week: [{ cutoff: 13 }], saturday: [{ cutoff: 12 }], sunday: [{ cutoff: 12 }] } })
+    if (url.pathname === '/flex/sites/MLA/users/7/services/55/configurations/delivery-ranges/v1') {
+      if (req.method === 'PUT') { state.flex = JSON.parse(body); return res.writeHead(204).end() }
+      return json(state.flex ?? { delivery_window: 'same_day', delivery_ranges: { week: [{ cutoff: 13 }], saturday: [{ cutoff: 12 }], sunday: [{ cutoff: 12 }] } })
+    }
     // Drop-off: de lunes a sábado, corte a las 11 y entrega hasta las 16; el domingo no se despacha.
     if (url.pathname === '/users/7/shipping/schedule/xd_drop_off') return json({ schedule: Object.fromEntries(['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
       .map(d => [d, d === 'sunday' ? { work: false, detail: null } : { work: true, detail: [{ from: '16:00', to: '', cutoff: '11:00' }] }])) })
@@ -986,6 +989,10 @@ test('precios dinámicos y etiquetas: calcular, aplicar, automático, promoción
     assert.match(await (await panel('/panel/etiquetas/ventas?cuenta=7&desde=2026-10-01&hasta=2026-11-24')).text(), /hasta 31 días/)
     assert.match(await (await panel('/panel/etiquetas/ventas?cuenta=7&desde=ayer&hasta=hoy')).text(), /rango de fechas válido/)
     assert.equal((await panel('/panel/etiquetas/ventas?cuenta=8')).status, 404)
+    // Flex sin sábados: el resto de la configuración queda igual.
+    const flex = await (await panel('/panel/etiquetas/flex/sin-sabados', { cuenta: '7' })).json()
+    assert.deepEqual(flex, { antes: [{ cutoff: 12 }], ahora: { week: [{ cutoff: 13 }], sunday: [{ cutoff: 12 }] } })
+    assert.equal(ml.flex.delivery_window, 'same_day')
     // Pendientes: todo lo que falta despachar, sin importar qué día se vendió; lo que ya salió no aparece.
     Object.assign(ml.orders, { 205: { ...paid(205, 905), date_created: '2026-11-20T23:30:00-03:00' }, 206: paid(206, 906), 207: paid(207, 907) })
     ml.search = [201, 202, 203, 204, 205, 206, 207]

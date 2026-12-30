@@ -76,6 +76,15 @@ export default function etiquetas(ctx) {
     hours = hours.filter(h => Number.isInteger(h) && h >= 0 && h <= 23)
     return hours.length ? Math.min(...hours) : null
   })
+  // Deja de ofrecer Flex los sábados: reescribe los rangos de entrega de la cuenta tal como están, sin el sábado.
+  async function noSaturdays(account) {
+    const sub = (await ml(account, `/flex/sites/MLA/users/${account}/subscriptions/v1`)).find(s => s?.mode === 'FLEX' && s.status === 'in')
+    if (!sub) fail('La cuenta no tiene Flex activo')
+    const path = `/flex/sites/MLA/users/${account}/services/${sub.service_id}/configurations/delivery-ranges/v1`
+    const { delivery_window, delivery_ranges: { saturday, ...rest } } = await ml(account, path)
+    if (saturday) await ml(account, path, 'PUT', { delivery_window, delivery_ranges: rest })
+    return { antes: saturday ?? null, ahora: (await ml(account, path)).delivery_ranges }
+  }
   // Drop-off de hoy, según Mercado Libre: el corte de ventas y hasta qué hora se lleva el paquete («from» en su documentación).
   // null: la cuenta no usa drop-off; sin horas: hoy no se despacha.
   const dropoffHours = account => remember(`dropoff:${account}:${day(now())}`, 1800000, async () => {
@@ -206,6 +215,9 @@ ${account ? `<div id="etiquetas" data-cuenta="${account}"><p class="caja">Cargan
         const today = day(now())
         const data = await (params.get('pendientes') ? sales(mine(account)) : sales(mine(account), params.get('desde') || today, params.get('hasta') || today)).catch(asData)
         return { body: JSON.stringify(data), type: 'application/json; charset=utf-8' }
+      }
+      if (method === 'POST' && path === '/panel/etiquetas/flex/sin-sabados') {
+        return { body: JSON.stringify(await noSaturdays(mine(account)).catch(asData)), type: 'application/json; charset=utf-8' }
       }
       // Las etiquetas de los envíos elegidos (POST: Mercado Libre los marca como impresos).
       if (method === 'POST' && path === '/panel/etiquetas/pdf') {
