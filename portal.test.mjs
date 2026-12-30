@@ -1241,9 +1241,9 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
       .match(/<details class="ini-vuelven"[\s\S]*?<\/details>/g)?.map(x => x.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) ?? []
     const dias = await paquetes({ periodo: '30' })
     assert.equal(dias.length, 3)
-    assert.match(dias[0], /^martes 24\/11 · 1 paquete · \$7\.200 .*todavía no salió 2 × \$3\.600/)
-    assert.match(dias[1], /^lunes 23\/11 · 1 paquete · \$21\.600 .*1 × \$3\.600 5 × \$3\.600/)
-    assert.match(dias[2], /^sábado 21\/11 · 1 paquete · sin costo /)
+    assert.match(dias[0], /^martes 24\/11 · 1 paquete · 2 productos · \$7\.200 .*todavía no salió 2 × \$3\.600/)
+    assert.match(dias[1], /^lunes 23\/11 · 1 paquete · 6 productos · \$21\.600 .*1 × \$3\.600 5 × \$3\.600/)
+    assert.match(dias[2], /^sábado 21\/11 · 1 paquete · \d+ productos? · sin costo /)
     // Un día, una semana o un mes, y las flechas. Hoy es lunes 23/11.
     const nombres = async extra => (await paquetes(extra)).map(x => x.split(' · ')[0])
     assert.deepEqual(await nombres({ periodo: 'hoy' }), ['lunes 23/11'], 'hoy: sólo lo que sale hoy, aunque se haya vendido antes')

@@ -226,6 +226,8 @@ export default function inicio(ctx) {
       for (const i of r.items) {
         const f = families.get(`${i.item}:${i.variation}`)
         const c = f && unitCost.get(f.group_id)
+        // Lo que se entrega: los packs de su familia (80 paños son 8 packs de 10); sin familia, las unidades vendidas.
+        i.product = f?.name ?? i.title; i.units = i.qty * (f?.factor ?? 1)
         if (c === undefined || c === null) known = false
         else { i.packs = i.qty * f.factor; i.unitCost = c; cogs += i.packs * c }
       }
@@ -580,18 +582,27 @@ ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[
       for (const k of list) { const name = `${weekday.format(k.day)} ${dayMonth.format(k.day)}`; groups.set(name, [...(groups.get(name) ?? []), k]) }
       const cost = ks => ks.reduce((t, k) => t + k.cost, 0)
       const costText = ks => ks.some(k => k.cost) ? money(cost(ks)) : 'sin costo'
-      const count = n => `${n} paquete${n === 1 ? '' : 's'}`
+      const count = (n, word = 'paquete') => `${n} ${word}${n === 1 ? '' : 's'}`
+      // Cuántos productos hay que entregar, en total y de cada uno.
+      const units = ks => ks.reduce((t, k) => t + k.items.reduce((u, i) => u + i.units, 0), 0)
+      const products = ks => {
+        const m = new Map()
+        for (const i of ks.flatMap(k => k.items)) m.set(i.product, (m.get(i.product) ?? 0) + i.units)
+        return [...m].sort((a, b) => b[1] - a[1])
+      }
+      const pending = units(list.filter(k => !k.out)), past = p.end <= dayStart(now())
       const unknown = list.filter(k => k.items.some(i => i.packs === undefined)).length
       return head + `
 <section class="ini-cifras">
   <div class="ini-real"><span>Costo de los paquetes</span><b>${money(cost(list))}</b><small>${esc(p.label)}</small></div>
-  <div><span>Paquetes</span><b>${list.length}</b></div>
+  <div><span>Productos ${past ? 'entregados' : 'a entregar'}</span><b>${units(list)}</b><small>en ${count(list.length)}${pending ? ` · ${pending} todavía sin salir` : ''}</small></div>
   <div><span>Promedio por paquete</span><b>${money(list.length ? cost(list) / list.length : 0)}</b></div>
 </section>
 <form method="post" action="/panel/inicio/pano" class="ini-filtros">${['cuenta', 'periodo', 'mover', 'desde', 'hasta'].map(k => k === 'cuenta' ? hidden(k, shown.id) : params.get(k) ? hidden(k, params.get(k)) : '').join('')}
   <label>Costo por paño ($)${input('costo_pano', padCost(), '0')}</label><button formaction="/panel/inicio/pano">Guardar</button></form>
 <p class="ini-nota">Lo que te cuesta la mercadería, sin embalaje ni envío. Cada paquete cuenta el día que sale, no el que se compró.${unknown ? ` <span class="aviso">${count(unknown)} con productos sin costo: <a data-swap href="${esc(keep({ ver: 'costos' }))}">cargalo en Costos</a>.</span>` : ''}</p>
-<section class="ini-panel">${[...groups].map(([name, ks], i) => `<details class="ini-vuelven" ${i && p.key !== 'rango' ? '' : 'open'}><summary><b>${esc(name)}</b> · ${count(ks.length)} · <b>${costText(ks)}</b></summary>
+<section class="ini-panel">${[...groups].map(([name, ks], i) => `<details class="ini-vuelven" ${i && p.key !== 'rango' ? '' : 'open'}><summary><b>${esc(name)}</b> · ${count(ks.length)} · ${count(units(ks), 'producto')} · <b>${costText(ks)}</b></summary>
+<ul class="ini-entregar">${products(ks).map(([name, n]) => `<li><b>${n}</b> × ${esc(name)}</li>`).join('')}</ul>
 <div class="tabla"><table><tr><th>Paquete</th><th>Cálculo</th><th>Costo</th></tr>${ks.map(k => `<tr><td>${k.items.map(l => esc(l.title)).join('<br>')}<small>Comprado ${esc(date(k.at))} · ${{ flex: 'Flex', dropoff: 'Drop-off', full: 'Full' }[k.kind] ?? 'Sin envío'}${k.out ? '' : ' · todavía no salió'}</small></td>
   <td>${k.items.map(l => l.packs === undefined ? 'sin costo' : `${l.packs} × ${money(l.unitCost)}`).join('<br>')}</td><td><b>${costText([k])}</b></td></tr>`).join('')}</table></div></details>`).join('') || '<p>Sin paquetes en este período.</p>'}</section>`
     }
@@ -710,6 +721,7 @@ const CSS = `.ini-barra{display:flex;flex-wrap:wrap;justify-content:space-betwee
 .ini-vistas a:hover,.ini-modo a:hover{color:var(--tinta)}.ini-vistas a[aria-current],.ini-modo a[aria-current]{background:var(--acento);color:#fff}
 .ini-vistas a:focus-visible,.ini-modo a:focus-visible{outline:2px solid var(--acento);outline-offset:-2px}
 .ini-periodo{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0}.ini-periodo select,.ini-periodo input{min-height:38px}
+.ini-entregar{list-style:none;margin:4px 0 12px;padding:0;display:grid;gap:4px}.ini-entregar b{font-size:17px}
 .ini-mover{display:flex;align-items:center;justify-content:center;gap:8px;margin:8px 0}.ini-mover b{min-width:190px;text-align:center;font-size:16px}
 .ini-mover a,.ini-mover span{flex:0 0 44px;height:44px;display:grid;place-items:center;border:1px solid var(--linea);border-radius:10px;background:var(--papel);color:var(--acento);font-size:26px;line-height:1;text-decoration:none}
 .ini-mover span{opacity:.35}.ini-mover a:focus-visible{outline:2px solid var(--acento)}
