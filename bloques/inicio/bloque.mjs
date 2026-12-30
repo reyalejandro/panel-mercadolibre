@@ -396,8 +396,8 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
 </section>`
   }
 
-  // Consulta directa a Mercado Libre con la cuenta conectada: sólo lectura y sólo reputación, ventas, envíos y reclamos.
-  const READABLE = /^\/(users\/\d+|orders\/(search|\d+)|shipments\/\d+(\/[a-z_]+)?|post-purchase\/v1\/claims\/(search|\d+(\/[a-z-]+)?))(\?[\w=&.:,%+-]*)?$/
+  // Consulta directa a Mercado Libre con la cuenta conectada: sólo lectura y sólo reputación, horarios de despacho, ventas, envíos y reclamos.
+  const READABLE = /^\/(users\/\d+(\/shipping\/schedule\/[a-z_]+)?|flex\/sites\/MLA\/users\/\d+\/(subscriptions|services\/\d+\/configurations\/(delivery-ranges|coverage\/zones))\/v1|orders\/(search|\d+)|shipments\/\d+(\/[a-z_]+)?|post-purchase\/v1\/claims\/(search|\d+(\/[a-z-]+)?))(\?[\w=&.:,%+-]*)?$/
 
   // ---- Formularios
   async function route({ method, path, form: f, params, account }) {
