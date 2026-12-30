@@ -590,18 +590,18 @@ ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[
         for (const i of ks.flatMap(k => k.items)) m.set(i.product, (m.get(i.product) ?? 0) + i.units)
         return [...m].sort((a, b) => b[1] - a[1])
       }
-      const pending = units(list.filter(k => !k.out)), past = p.end <= dayStart(now())
+      const pending = units(list.filter(k => !k.out)), done = p.end <= dayStart(now()) && !pending
       const unknown = list.filter(k => k.items.some(i => i.packs === undefined)).length
       return head + `
 <section class="ini-cifras">
   <div class="ini-real"><span>Costo de los paquetes</span><b>${money(cost(list))}</b><small>${esc(p.label)}</small></div>
-  <div><span>Productos ${past ? 'entregados' : 'a entregar'}</span><b>${units(list)}</b><small>en ${count(list.length)}${pending ? ` · ${pending} todavía sin salir` : ''}</small></div>
+  <div><span>Productos ${done ? 'despachados' : 'a entregar'}</span><b>${units(list)}</b><small>en ${count(list.length)}${pending ? ` · ${pending} todavía sin salir` : ''}</small></div>
   <div><span>Promedio por paquete</span><b>${money(list.length ? cost(list) / list.length : 0)}</b></div>
 </section>
 <form method="post" action="/panel/inicio/pano" class="ini-filtros">${['cuenta', 'periodo', 'mover', 'desde', 'hasta'].map(k => k === 'cuenta' ? hidden(k, shown.id) : params.get(k) ? hidden(k, params.get(k)) : '').join('')}
   <label>Costo por paño ($)${input('costo_pano', padCost(), '0')}</label><button formaction="/panel/inicio/pano">Guardar</button></form>
 <p class="ini-nota">Lo que te cuesta la mercadería, sin embalaje ni envío. Cada paquete cuenta el día que sale, no el que se compró.${unknown ? ` <span class="aviso">${count(unknown)} con productos sin costo: <a data-swap href="${esc(keep({ ver: 'costos' }))}">cargalo en Costos</a>.</span>` : ''}</p>
-<section class="ini-panel">${[...groups].map(([name, ks], i) => `<details class="ini-vuelven" ${i && p.key !== 'rango' ? '' : 'open'}><summary><b>${esc(name)}</b> · ${count(ks.length)} · ${count(units(ks), 'producto')} · <b>${costText(ks)}</b></summary>
+<section class="ini-panel">${[...groups].map(([name, ks], i) => `<details class="ini-vuelven" ${i && p.key !== 'rango' ? '' : 'open'}><summary><span><b>${esc(name)}</b> · ${count(ks.length)} · ${count(units(ks), 'producto')} · <b>${costText(ks)}</b></span></summary>
 <ul class="ini-entregar">${products(ks).map(([name, n]) => `<li><b>${n}</b> × ${esc(name)}</li>`).join('')}</ul>
 <div class="tabla"><table><tr><th>Paquete</th><th>Cálculo</th><th>Costo</th></tr>${ks.map(k => `<tr><td>${k.items.map(l => esc(l.title)).join('<br>')}<small>Comprado ${esc(date(k.at))} · ${{ flex: 'Flex', dropoff: 'Drop-off', full: 'Full' }[k.kind] ?? 'Sin envío'}${k.out ? '' : ' · todavía no salió'}</small></td>
   <td>${k.items.map(l => l.packs === undefined ? 'sin costo' : `${l.packs} × ${money(l.unitCost)}`).join('<br>')}</td><td><b>${costText([k])}</b></td></tr>`).join('')}</table></div></details>`).join('') || '<p>Sin paquetes en este período.</p>'}</section>`
