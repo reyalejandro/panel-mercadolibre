@@ -1,6 +1,6 @@
 # Inicio
 
-El resumen del negocio y lo que realmente se gasta y se gana en Mercado Libre. Cinco apartados: **Resumen**, **Envíos**, **Paquetes**, **Ganancia** y **Costos**.
+El resumen del negocio y lo que realmente se gasta y se gana en Mercado Libre. Cinco apartados: **Resumen**, **Envíos**, **Paquetes**, **Ganancia** y **Costos**. El período (día, semana, mes, 7 días, 30 días o fechas elegidas) se aplica al elegirlo y se mueve con las flechas.
 
 - **Datos exactos de Mercado Libre:** cada 15 minutos trae las ventas de los últimos 60 días con sus cargos (`/billing/integration/group/ML/order/details`: comisión `CVFV`, cargo fijo `CVFF`, retenciones), el costo de envío (`/shipments/{id}/costs`) y la localidad de entrega. Quedan guardados: la página abre al instante. Con la página abierta se actualiza sola: se vuelve a leer cada minuto y pide datos nuevos si tienen más de 5 minutos.
 - **Cargos de la cuenta:** una vez por día lee la facturación de los dos últimos períodos (`/billing/integration/periods/key/{key}/group/ML/details`) y guarda lo que no es de una venta: publicidad (Product Ads y seguidores, menos sus anulaciones), mantenimiento de Mi página, el dinero en garantía de reputación y percepciones. Se descuentan en la fecha de cada cargo, en «Lo que deja Mercado Libre» y en la ganancia real; al buscar una venta no se cuentan.
@@ -10,7 +10,7 @@ El resumen del negocio y lo que realmente se gasta y se gana en Mercado Libre. C
   - **Drop-off:** se toma lo que cobra Mercado Libre.
   - **Flex:** el transporte cobra por zona (tarifas editables) y Mercado Libre paga su parte. Mientras no la informe, se estima con el 100 % de su costo debajo del umbral (por defecto $33.000 por compra) y con el porcentaje configurado desde el umbral (por defecto 10 %).
   - La tabla trae los partidos de Fixy y las localidades de cada uno que Mercado Libre informa a veces en lugar del partido (Villa Ballester, Olivos, Bella Vista…). Una localidad que no está se elige una sola vez y queda guardada.
-- **Paquetes:** lo que cuesta la mercadería de cada paquete (un carrito es un paquete), por día, semana o mes, con el costo por unidad de Costos.
+- **Paquetes:** lo que cuesta la mercadería de cada paquete (un carrito es un paquete), día por día, con el costo por unidad de Costos.
   - Cada paquete cuenta el día que sale: el escaneo en el punto de despacho (drop-off) o la salida a la calle (Flex). Mientras no salga, el límite de despacho de Mercado Libre (`/shipments/{id}/sla`), que ya tiene en cuenta el horario de corte, los fines de semana y los feriados.
   - **Costo por paño:** se cambia ahí mismo o en Costos y recalcula todas las familias que en Costos dicen cuántos paños traen. Vale para todos los paquetes, también los anteriores.
 - **Ganancia:** gráfico de torta con dos vistas.

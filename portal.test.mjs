@@ -1244,12 +1244,24 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     assert.match(dias[0], /^martes 24\/11 · 1 paquete · \$7\.200 .*todavía no salió 2 × \$3\.600/)
     assert.match(dias[1], /^lunes 23\/11 · 1 paquete · \$21\.600 .*1 × \$3\.600 5 × \$3\.600/)
     assert.match(dias[2], /^sábado 21\/11 · 1 paquete · sin costo /)
-    assert.deepEqual((await paquetes({ periodo: 'hoy' })).map(x => x.slice(0, 11)), ['lunes 23/11'], 'hoy: sólo lo que sale hoy, aunque se haya vendido antes')
+    // Un día, una semana o un mes, y las flechas. Hoy es lunes 23/11.
+    const nombres = async extra => (await paquetes(extra)).map(x => x.split(' · ')[0])
+    assert.deepEqual(await nombres({ periodo: 'hoy' }), ['lunes 23/11'], 'hoy: sólo lo que sale hoy, aunque se haya vendido antes')
+    assert.deepEqual(await nombres({ periodo: 'dia', mover: '1' }), ['martes 24/11'], 'mañana')
+    assert.deepEqual(await nombres({ periodo: 'dia', mover: '-2' }), ['sábado 21/11'])
+    assert.deepEqual(await nombres({ periodo: 'semana' }), ['martes 24/11', 'lunes 23/11'])
+    assert.deepEqual(await nombres({ periodo: 'semana', mover: '-1' }), ['sábado 21/11'])
+    assert.equal((await nombres({ periodo: 'mes' })).length, 3)
+    assert.deepEqual(await nombres({ periodo: 'anterior' }), [])
+    const lapso = extra => { const p = inicio.period(new URLSearchParams(extra)); return [p.from, p.end].map(ms => new Date(ms - 3 * 3600000).toISOString().slice(0, 10)).concat(p.label) }
+    assert.deepEqual(lapso({ periodo: 'mes', mover: '-11' }), ['2025-12-01', '2026-01-01', 'diciembre de 2025'])
+    assert.deepEqual(lapso({ periodo: '7', mover: '-1' }), ['2026-11-10', '2026-11-17', 'del 10/11 al 16/11'])
+    assert.deepEqual(lapso({ periodo: 'rango', desde: '2026-11-01', hasta: '2026-11-10', mover: '-1' }), ['2026-10-22', '2026-11-01', 'del 22/10 al 31/10'])
+    const flechas = await (await panel('/panel/inicio?cuenta=7&ver=paquetes&periodo=semana')).text()
+    assert.match(flechas, /mover=-1" aria-label="Anterior">‹<\/a><b>semana del 23\/11 al 29\/11<\/b><a[^>]*mover=1" aria-label="Siguiente"/)
     assert.equal((await paquetes({ periodo: 'rango', desde: '2026-11-21', hasta: '2026-11-23' })).length, 2, 'un rango trae todos sus días')
     assert.equal((await paquetes({ periodo: 'rango', desde: '2026-11-23', hasta: '2026-11-21' })).length, 2, 'al revés, se ordena')
     assert.equal((await paquetes({ periodo: 'rango', desde: '', hasta: '2026-11-21' })).length, 1, 'con una sola fecha, ese día')
-    assert.match((await paquetes({ periodo: '30', agrupar: 'semana' }))[0], /^semana del 23\/11 · 2 paquetes · \$28\.800/)
-    assert.match((await paquetes({ periodo: '30', agrupar: 'mes' }))[0], /^noviembre de 2026 · 3 paquetes · \$28\.800/)
     // Costo por paño: la familia que dice cuántos paños trae se calcula sola, y cambiar el monto la actualiza. Vacío: vuelve al costo fijo.
     const costoFamilia = async () => /name="familia_1"[^>]*value="([^"]*)"|name="panos_1"[\s\S]*?<b>\$([^<]*)/.exec(await (await panel('/panel/inicio?cuenta=7&ver=costos')).text()).slice(1).join('')
     const gastos = { cuenta: '7', nombre_1: 'Embalaje', monto_1: '1.815', cada_1: 'venta', activo_1: 'on' }
