@@ -29,6 +29,7 @@ export default function inicio(ctx) {
   // Paños que trae una unidad de la familia: con eso, su costo sale del costo por paño.
   if (!q("SELECT 1 FROM pragma_table_info('costo_familia') WHERE name='pads'").get()) db.exec('ALTER TABLE costo_familia ADD COLUMN pads INTEGER NOT NULL DEFAULT 0')
   const padCost = () => Number(setting('costo_pano', 0))
+  const savePadCost = value => { save('costo_pano', value); q('UPDATE costo_familia SET unit_cost=pads*? WHERE pads>0').run(value) }
   const cents = v => Math.round((Number(v) || 0) * 100)
   const money = c => (c < 0 ? '−$' : '$') + Math.abs(Math.round(c / 100)).toLocaleString('es-AR')
   const pct = (a, b) => b ? `${(a / b * 100).toLocaleString('es-AR', { maximumFractionDigits: 1 })} %` : '—'
@@ -368,7 +369,7 @@ export default function inicio(ctx) {
     const csv = new URLSearchParams({ cuenta: account, vuelven: w.kind })
     for (const k of ['v_anio', 'v_mes', 'v_semana', 'v_desde', 'v_hasta']) if (params.get(k)) csv.set(k, params.get(k))
     return `<section class="ini-panel" id="vuelven"><h2>Volvieron a comprarte</h2>
-<form method="get" action="/panel/inicio#vuelven" class="ini-periodo ini-filtro">${keep}
+<form method="get" action="/panel/inicio#vuelven" class="ini-periodo ini-filtro" ${RELOAD}>${keep}
   <select name="vuelven" aria-label="Período de las compras" onchange="for(const i of this.form.querySelectorAll('[data-k]'))i.hidden=!i.dataset.k.split(' ').includes(this.value)">${[['todo', 'Todas las compras'], ['anio', 'Un año'], ['mes', 'Un mes'], ['semana', 'Una semana'], ['rango', 'Elegir fechas…']].map(([k, t]) => `<option value="${k}" ${w.kind === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
   <select name="v_anio" aria-label="Año" data-k="anio" ${show('anio')}>${years.map(y => `<option ${params.get('v_anio') === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
   <input type="month" name="v_mes" aria-label="Mes" data-k="mes" value="${val('v_mes') || ymdAR(now()).slice(0, 7)}" ${show('mes')}>
@@ -411,20 +412,21 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
           }
           const name = String(f.get('nombre_nuevo') ?? '').trim().slice(0, 60)
           if (name) { const per = PER[f.get('cada_nuevo')] ? f.get('cada_nuevo') : 'mes'; q('INSERT INTO costos(name, amount, per) VALUES(?,?,?)').run(name, amountOf(f.get('monto_nuevo')), per) }
-          for (const [k, v] of f) {
-            const id = /^familia_(\d+)$/.exec(k)?.[1]
-            if (!id) continue
-            const pads = Math.min(1000, Math.floor(Number(f.get('panos_' + id)) || 0))
-            if (pads < 1 && String(v).trim() === '') q('DELETE FROM costo_familia WHERE group_id=?').run(Number(id))
+          if (f.has('costo_pano')) savePadCost(amountOf(f.get('costo_pano')))
+          for (const id of new Set([...f.keys()].map(k => /^(?:familia|panos)_(\d+)$/.exec(k)?.[1]).filter(Boolean).map(Number))) {
+            const pads = Math.max(0, Math.min(1000, Math.floor(Number(f.get('panos_' + id)) || 0)))
+            const fixed = f.get('familia_' + id)
+            // Sin paños y sin el campo de costo (venía calculado): queda como costo fijo lo último que se calculó.
+            if (!pads && fixed === null) q('UPDATE costo_familia SET pads=0 WHERE group_id=?').run(id)
+            else if (!pads && String(fixed).trim() === '') q('DELETE FROM costo_familia WHERE group_id=?').run(id)
             else q('INSERT INTO costo_familia(group_id, unit_cost, pads) VALUES(?,?,?) ON CONFLICT(group_id) DO UPDATE SET unit_cost=excluded.unit_cost, pads=excluded.pads')
-              .run(Number(id), pads > 0 ? pads * padCost() : amountOf(v), Math.max(0, pads))
+              .run(id, pads ? pads * padCost() : amountOf(fixed), pads)
           }
         })
         return { location: `/panel/inicio?ver=costos&ok=${encodeURIComponent('Costos guardados')}${f.get('cuenta') ? '&cuenta=' + encodeURIComponent(f.get('cuenta')) : ''}` }
       }
       case '/panel/inicio/pano': {
-        const value = amountOf(f.get('costo_pano'))
-        tx(() => { save('costo_pano', value); q('UPDATE costo_familia SET unit_cost=pads*? WHERE pads>0').run(value) })
+        tx(() => savePadCost(amountOf(f.get('costo_pano'))))
         const back = new URLSearchParams({ ver: 'paquetes', ok: 'Costo por paño guardado' })
         for (const k of ['cuenta', 'periodo', 'desde', 'hasta', 'agrupar']) if (f.get(k)) back.set(k, f.get(k))
         return { location: '/panel/inicio?' + back }
@@ -478,7 +480,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
     const head = `<style>${CSS}</style><h1>Inicio</h1>
 <div class="ini-barra">
   <nav class="ini-vistas" aria-label="Apartados">${tabs.map(([k, t]) => `<a data-swap href="${esc(keep({ ver: k }))}" ${view === k ? 'aria-current="page"' : ''}>${t}</a>`).join('')}</nav>
-  ${view === 'costos' ? '' : `<form method="get" action="/panel/inicio" class="ini-periodo">${hidden('cuenta', shown.id)}${hidden('ver', view)}
+  ${view === 'costos' ? '' : `<form method="get" action="/panel/inicio" class="ini-periodo" ${RELOAD}>${hidden('cuenta', shown.id)}${hidden('ver', view)}
     <select name="periodo" aria-label="Período" onchange="this.form.desde.hidden=this.form.hasta.hidden=this.value!=='rango'">${[...periods, ['rango', 'Elegir fechas…']].map(([k, t]) => `<option value="${k}" ${p.key === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
     <input type="date" name="desde" aria-label="Desde" value="${esc(params.get('desde') ?? '')}" ${p.key === 'rango' ? '' : 'hidden'}><input type="date" name="hasta" aria-label="Hasta" value="${esc(params.get('hasta') ?? '')}" ${p.key === 'rango' ? '' : 'hidden'}>
     ${view === 'paquetes' ? groupSelect(groupOf(params), 'aria-label="Agrupar"') : ''}<button class="secundario">Ver</button></form>`}
@@ -535,7 +537,7 @@ ${returningSection(shown.id, params)}`
       const total = list.reduce((t, s) => t + s.ship, 0)
       const flex = list.filter(s => s.kind === 'flex'), drop = list.filter(s => s.kind === 'dropoff')
       return head + `
-<form method="get" action="/panel/inicio" class="ini-filtros" role="search">${hidden('cuenta', shown.id)}${hidden('ver', 'envios')}${hidden('periodo', p.key)}${params.get('desde') ? hidden('desde', params.get('desde')) : ''}${params.get('hasta') ? hidden('hasta', params.get('hasta')) : ''}
+<form method="get" action="/panel/inicio" class="ini-filtros" role="search" ${RELOAD}>${hidden('cuenta', shown.id)}${hidden('ver', 'envios')}${hidden('periodo', p.key)}${params.get('desde') ? hidden('desde', params.get('desde')) : ''}${params.get('hasta') ? hidden('hasta', params.get('hasta')) : ''}
   <label class="ini-buscar">Buscar<input name="q" value="${esc(params.get('q') ?? '')}" placeholder="producto o número de venta" autocomplete="off"></label>
   <label class="check"><input type="checkbox" name="log" value="flex" ${kinds.includes('flex') ? 'checked' : ''}> Flex</label>
   <label class="check"><input type="checkbox" name="log" value="dropoff" ${kinds.includes('dropoff') ? 'checked' : ''}> Drop-off</label>
@@ -574,7 +576,7 @@ ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[
   <div><span>Promedio por paquete</span><b>${money(list.length ? cost(list) / list.length : 0)}</b></div>
 </section>
 <form method="post" action="/panel/inicio/pano" class="ini-filtros">${['cuenta', 'periodo', 'desde', 'hasta', 'agrupar'].map(k => k === 'cuenta' ? hidden(k, shown.id) : params.get(k) ? hidden(k, params.get(k)) : '').join('')}
-  <label>Costo por paño ($)${input('costo_pano', padCost(), '0')}</label><button>Guardar</button></form>
+  <label>Costo por paño ($)${input('costo_pano', padCost(), '0')}</label><button formaction="/panel/inicio/pano">Guardar</button></form>
 <p class="ini-nota">Lo que te cuesta la mercadería, sin embalaje ni envío. Cada paquete cuenta el día que sale, no el que se compró.${unknown ? ` <span class="aviso">${count(unknown)} con productos sin costo: <a data-swap href="${esc(keep({ ver: 'costos' }))}">cargalo en Costos</a>.</span>` : ''}</p>
 <section class="ini-panel">${[...groups].map(([name, ks], i) => `<details class="ini-vuelven" ${i && p.key !== 'rango' ? '' : 'open'}><summary><b>${esc(name)}</b> · ${count(ks.length)} · <b>${costText(ks)}</b></summary>
 <div class="tabla"><table><tr><th>Paquete</th><th>Cálculo</th><th>Costo</th></tr>${ks.map(k => `<tr><td>${k.items.map(l => esc(l.title)).join('<br>')}<small>Comprado ${esc(date(k.at))} · ${{ flex: 'Flex', dropoff: 'Drop-off', full: 'Full' }[k.kind] ?? 'Sin envío'}${k.out ? '' : ' · todavía no salió'}</small></td>
@@ -622,8 +624,8 @@ ${e.missingCost || e.missingZones.size || e.pending ? `<p class="ini-nota aviso"
     const unknown = [...economics(shown.id, now() - 60 * D, now() + 1).missingZones.values()]
     return head + `
 <form method="post" action="/panel/inicio/costos">${hidden('cuenta', shown.id)}
-<section class="ini-panel"><h2>Costo de la mercadería</h2><p class="ini-nota">Lo que te cuesta una unidad de cada familia (el padre ×1). Un hijo ×4 cuenta cuatro unidades. Si ponés cuántos paños trae, el costo se calcula solo con el costo por paño de Paquetes.</p>
-${families.length ? `<div class="tabla"><table><tr><th>Familia</th><th>Paños que trae</th><th>Costo por unidad</th></tr>${families.map(g => `<tr><td>${esc(g.name)}</td><td><input name="panos_${g.id}" type="number" min="1" max="1000" value="${g.pads || ''}" placeholder="—" aria-label="Paños que trae ${esc(g.name)}"></td><td>${input('familia_' + g.id, g.unit_cost, 'sin cargar')}</td></tr>`).join('')}</table></div>` : '<p>Armá tus familias en Stock dinámico para cargar el costo de cada producto.</p>'}</section>
+<section class="ini-panel"><h2>Costo de la mercadería</h2><p class="ini-nota">Lo que te cuesta una unidad de cada familia (el padre ×1). Un hijo ×4 cuenta cuatro unidades.</p>
+${families.length ? `<label class="ini-pano">Costo por paño ($): cambia todas las familias que dicen cuántos paños traen${input('costo_pano', padCost(), '0')}</label><div class="tabla"><table><tr><th>Familia</th><th>Paños que trae</th><th>Costo por unidad</th></tr>${families.map(g => `<tr><td>${esc(g.name)}</td><td><input name="panos_${g.id}" type="number" min="1" max="1000" value="${g.pads || ''}" placeholder="—" aria-label="Paños que trae ${esc(g.name)}"></td><td>${g.pads ? `<b>${money(g.unit_cost)}</b>` : input('familia_' + g.id, g.unit_cost, 'sin cargar')}</td></tr>`).join('')}</table></div>` : '<p>Armá tus familias en Stock dinámico para cargar el costo de cada producto.</p>'}</section>
 <section class="ini-panel"><h2>Gastos del negocio</h2><p class="ini-nota">Se reparten en el período elegido. Un gasto mensual cuenta la parte de los días que mirás. Dejá el nombre vacío para borrarlo.</p>
 <div class="tabla"><table><tr><th>Gasto</th><th>Monto</th><th>Cada</th><th>Usar</th></tr>
 ${q('SELECT * FROM costos ORDER BY id').all().map(c => `<tr><td><input name="nombre_${c.id}" value="${esc(c.name)}" maxlength="60"></td><td>${input('monto_' + c.id, c.amount, '0')}</td>
@@ -631,13 +633,13 @@ ${q('SELECT * FROM costos ORDER BY id').all().map(c => `<tr><td><input name="nom
   <td><label class="check"><input type="checkbox" name="activo_${c.id}" ${c.active ? 'checked' : ''}> sí</label></td></tr>`).join('')}
 <tr><td><input name="nombre_nuevo" placeholder="Nuevo gasto (por ejemplo, alquiler)" maxlength="60"></td><td>${input('monto_nuevo', 0, '0')}</td>
   <td><select name="cada_nuevo">${Object.entries(PER).map(([k, v]) => `<option value="${k}" ${k === 'mes' ? 'selected' : ''}>${v}</option>`).join('')}</select></td><td></td></tr></table></div>
-<button>Guardar costos</button></section></form>
+<button formaction="/panel/inicio/costos">Guardar costos</button></section></form>
 <form method="post" action="/panel/inicio/envios">${hidden('cuenta', shown.id)}
 <section class="ini-panel"><h2>Envíos Flex con Fixy</h2><p class="ini-nota">Lo que cobra Fixy por un envío Flex en cada zona, con IVA. Mercado Libre paga su parte: el 100 % de su costo de envío debajo del umbral y el porcentaje indicado desde el umbral. Cuando Mercado Libre informa lo que pagó, se usa ese número.</p>
 <div class="ini-tarifas">${['CABA', 'GBA 1', 'GBA 2', 'GBA 3'].map(z => `<label>${z}${input('tarifa_' + z, t[z])}</label>`).join('')}
   <label>Umbral de Mercado Libre${input('umbral', threshold())}</label><label>Paga desde el umbral (%)${input('bono', bonus())}</label></div>
 ${unknown.length ? `<h3>Localidades sin zona</h3><p class="ini-nota">Elegí la zona de Fixy una sola vez; queda guardada.</p><div class="ini-tarifas">${unknown.map(c => `<label>${esc(c || 'sin localidad')}<select name="zona:${esc(c)}"><option value="">elegir…</option>${['CABA', 'GBA 1', 'GBA 2', 'GBA 3', 'Fuera de zona'].map(z => `<option>${z}</option>`).join('')}</select></label>`).join('')}</div>` : ''}
-<button>Guardar envíos</button></section></form>`
+<button formaction="/panel/inicio/envios">Guardar envíos</button></section></form>`
   }
 
   return {
@@ -648,6 +650,9 @@ ${unknown.length ? `<h3>Localidades sin zona</h3><p class="ini-nota">Elegí la z
     sync, economics, period, returning,
   }
 }
+
+// Los filtros cargan la página entera: un portal anterior al 30/12/26 no actualizaba el contenido (y sus botones necesitan formaction).
+const RELOAD = 'onsubmit="this.submit();return false"'
 
 // La página se vuelve a leer sola cada minuto y al volver a la app, sin perder el lugar ni lo que está desplegado. Espera si se está usando un campo.
 // El código corre una sola vez, al entrar a Inicio; en Costos no hay marca y no toca el formulario.
@@ -707,6 +712,7 @@ details.ini-panel summary h2{margin:0}
 .ini-familias a{display:flex;flex-direction:column;padding:10px 12px;border:1px solid var(--linea);border-radius:10px;color:var(--tinta);text-decoration:none;transition:border-color .15s}
 .ini-familias a:hover{border-color:var(--acento)}.ini-familias span{font-size:13px;color:var(--suave);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ini-familias b{font-size:22px;font-variant-numeric:tabular-nums}.ini-familias small{color:var(--suave);font-size:12px}
+.ini-panel td input{box-sizing:border-box;min-width:0}.ini-pano{display:block;max-width:420px;margin:0 0 12px}.ini-pano input{display:block;margin-top:4px;font-size:18px}
 .ini-filtros{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:end;margin:8px 0}.ini-buscar{flex:1 1 240px}
 .ini-modo{margin:8px 0}
 .ini-torta-zona{display:grid;grid-template-columns:minmax(220px,300px) minmax(0,1fr);gap:24px;align-items:center}

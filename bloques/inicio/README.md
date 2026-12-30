@@ -12,7 +12,7 @@ El resumen del negocio y lo que realmente se gasta y se gana en Mercado Libre. C
   - La tabla trae los partidos de Fixy y las localidades de cada uno que Mercado Libre informa a veces en lugar del partido (Villa Ballester, Olivos, Bella Vista…). Una localidad que no está se elige una sola vez y queda guardada.
 - **Paquetes:** lo que cuesta la mercadería de cada paquete (un carrito es un paquete), por día, semana o mes, con el costo por unidad de Costos.
   - Cada paquete cuenta el día que sale: el escaneo en el punto de despacho (drop-off) o la salida a la calle (Flex). Mientras no salga, el límite de despacho de Mercado Libre (`/shipments/{id}/sla`), que ya tiene en cuenta el horario de corte, los fines de semana y los feriados.
-  - **Costo por paño:** se cambia ahí mismo y recalcula las familias que en Costos dicen cuántos paños traen. Vale para todos los paquetes, también los anteriores.
+  - **Costo por paño:** se cambia ahí mismo o en Costos y recalcula todas las familias que en Costos dicen cuántos paños traen. Vale para todos los paquetes, también los anteriores.
 - **Ganancia:** gráfico de torta con dos vistas.
   - **Lo que deja Mercado Libre:** lo que te deposita.
   - **Ganancia real:** descuenta además el transporte, el costo de la mercadería y los gastos del negocio. No descuenta ocio ni inversiones.
