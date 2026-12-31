@@ -44,7 +44,7 @@ export default function inicio(ctx) {
   if (!q("SELECT 1 FROM pragma_table_info('costos') WHERE name='account'").get()) db.exec("ALTER TABLE costos ADD COLUMN account TEXT NOT NULL DEFAULT ''")
 
   // Gastos editables. Se crean vacíos (en $0) la primera vez: cada vendedor carga los suyos.
-  const PER = { venta: 'por venta', unidad: 'por unidad', mes: 'por mes', anio: 'por año', porcentaje: '% de lo vendido', flex: 'por envío Flex', dropoff: 'por envío drop-off' }
+  const PER = { venta: 'por venta', unidad: 'por unidad', mes: 'por mes', anio: 'por año', porcentaje: '% de lo vendido', ddjj: '% de lo vendido, menos percepciones', flex: 'por envío Flex', dropoff: 'por envío drop-off' }
   if (!q('SELECT 1 FROM costos').get()) {
     for (const [name, per] of [['Embalaje', 'venta'], ['Monotributo', 'mes'], ['Luz', 'mes'], ['Expensas', 'mes'], ['Ingresos Brutos', 'porcentaje']]) {
       q('INSERT INTO costos(name, per) VALUES(?,?)').run(name, per)
@@ -270,20 +270,22 @@ export default function inicio(ctx) {
     const sum = (list, f) => list.reduce((t, x) => t + f(x), 0)
     const revenue = sum(sales, s => s.total)
     const trips = (list, kind) => list.filter(s => s.kind === kind && !s.shared).length
+    // Cargos de la cuenta (publicidad y otros): sólo en el total, no al buscar una venta. La publicidad cuenta el día en que se gastó, que es
+    // el anterior al del cobro.
+    const cuenta = words.length ? [] : q('SELECT name, SUM(amount) AS value FROM cargos_cuenta WHERE account=? AND at-(CASE name WHEN ? THEN 86400000 ELSE 0 END) >= ? AND at-(CASE name WHEN ? THEN 86400000 ELSE 0 END) < ? GROUP BY name ORDER BY value DESC').all(account, ADS, from, ADS, to)
+    // La percepción de Ingresos Brutos que cobra Mercado Libre es a cuenta de la DDJJ: ya figura entre sus cargos.
+    const perceived = sum(cuenta.filter(c => /percepci[oó]n.*IIBB/i.test(c.name)), c => c.value)
     const custom = q("SELECT * FROM costos WHERE active=1 AND account IN ('', ?)").all(account).map(c => {
       // Los gastos por mes y por año cuentan días enteros, hasta hoy: los que faltan todavía no se gastaron.
       const until = Math.min(to, c.until || to), list = sales.filter(s => s.at < until), end = dayStart(Math.max(from, Math.min(until, now() + 1)) - 1) + D
       const value = { venta: c.amount * list.length, unidad: c.amount * sum(list, s => s.units), mes: Math.round(c.amount * (monthsAt(end) - monthsAt(from))),
         anio: Math.round(c.amount * (end - from) / D / 365),
-        porcentaje: Math.round(sum(list, s => s.total) * c.amount / 10000), flex: c.amount * trips(list, 'flex'),
+        porcentaje: Math.round(sum(list, s => s.total) * c.amount / 10000), ddjj: Math.round(sum(list, s => s.total) * c.amount / 10000) - perceived, flex: c.amount * trips(list, 'flex'),
         dropoff: c.amount * trips(list, 'dropoff') }[c.per] ?? 0
       return { name: c.name, value }
     })
     const fees = { pct: sum(sales, s => s.fee_pct), fixed: sum(sales, s => s.fee_fixed), other: sum(sales, s => s.fee_other) }
     const taxes = sum(sales, s => s.taxes)
-    // Cargos de la cuenta (publicidad y otros): sólo en el total, no al buscar una venta. La publicidad cuenta el día en que se gastó, que es
-    // el anterior al del cobro.
-    const cuenta = words.length ? [] : q('SELECT name, SUM(amount) AS value FROM cargos_cuenta WHERE account=? AND at-(CASE name WHEN ? THEN 86400000 ELSE 0 END) >= ? AND at-(CASE name WHEN ? THEN 86400000 ELSE 0 END) < ? GROUP BY name ORDER BY value DESC').all(account, ADS, from, ADS, to)
     // Lo que deja Mercado Libre: lo cobrado menos sus cargos, el envío que cobra, retenciones, más lo que paga por Flex.
     const shipML = sum(sales, s => s.ship_seller - (s.kind === 'flex' ? s.mlPays : 0))
     const pocket = revenue - fees.pct - fees.fixed - fees.other - taxes - shipML - sum(cuenta, c => c.value)

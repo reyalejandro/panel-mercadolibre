@@ -1271,6 +1271,17 @@ test('inicio: envíos Flex y drop-off, lo que deja Mercado Libre y la ganancia r
     assert.equal(anual('7', 30), 23000, 'los días que faltan todavía no se gastaron')
     assert.equal(anual('8', 30), undefined)
     assert.match(await (await panel('/panel/inicio?cuenta=7&ver=costos')).text(), /<option value="7" selected>/)
+    // La DDJJ de Ingresos Brutos: el porcentaje de lo vendido menos la percepción que Mercado Libre ya cobró a cuenta.
+    { const d = new DatabaseSync(join(dir, 'portal.db'))
+      const ddjj = () => inicio.economics('7', november.from, november.to)
+      await panel('/panel/inicio/costos', { ...gastos, nombre_nuevo: 'DDJJ', monto_nuevo: '2,88', cada_nuevo: 'ddjj', de_nuevo: '7' })
+      const sin = ddjj()
+      assert.equal(sin.custom.find(c => c.name === 'DDJJ').value, Math.round(sin.revenue * 0.0288))
+      d.prepare("INSERT INTO cargos_cuenta VALUES('7', 'iibb', ?, 'Percepción impuesto IIBB Com. Electrónico CABA', 100000)").run(november.from)
+      const con = ddjj()
+      assert.equal(con.custom.find(c => c.name === 'DDJJ').value, Math.round(sin.revenue * 0.0288) - 100000)
+      assert.equal(con.real, sin.real, 'la percepción no se cuenta dos veces')
+      d.exec("DELETE FROM cargos_cuenta WHERE id='iibb'"); d.close() }
     // Un mes entero paga el gasto mensual justo, tenga 28, 30 o 31 días.
     await panel('/panel/inicio/costos', { ...gastos, nombre_nuevo: 'Alquiler', monto_nuevo: '1.000', cada_nuevo: 'mes' })
     for (const mover of [-1, -9]) {
