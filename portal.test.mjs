@@ -128,6 +128,8 @@ function fakeMercadoLibre() {
         sale_fee_details: { percentage_fee: fakePercent[t] * 100, fixed_fee: p < 15000 ? 1000 : 0 } }])
     }
     if (url.pathname === '/billing/integration/group/ML/order/details') return json({ results: state.billing })
+    if (url.pathname === '/advertising/advertisers') return state.ads ? json({ advertisers: [{ advertiser_id: 1, site_id: 'MLA' }] }) : json({}, 404)
+    if (url.pathname === '/advertising/MLA/advertisers/1/product_ads/ads/search') return json({ results: [], metrics_summary: { cost: state.ads[url.searchParams.get('date_from')] ?? 0 } })
     if (url.pathname === '/billing/integration/monthly/periods') return json({ results: state.periods })
     if (/^\/billing\/integration\/periods\/key\/[\d-]+\/group\/ML\/details$/.test(url.pathname)) return json({ results: state.accountDetails, total: state.accountDetails.length })
     const order = /^\/orders\/(\d+)$/.exec(url.pathname)?.[1]
@@ -417,88 +419,6 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
     assert.ok(logs.some(l => /venta 111 · devolución recibida · .* \+1 u/.test(l)))
     assert.match(await failed(panel('/panel/stock/devolucion', { cuenta: '7', venta: '111' })), /error=Esa devolución ya se sumó/)
 
-    // Fixy: las subidas del SKU del padre suman a la familia; la primera lectura marca desde dónde contar,
-    // las bajas (despachos) no se restan, pero la familia nunca queda por encima de Fixy; las devoluciones de una
-    // familia con Fixy las suma Fixy al ingresarlas.
-    const fixy = { stock: 0 }
-    fixy.server = createServer(async (req, res) => {
-      let body = ''
-      for await (const c of req) body += c
-      const { api_token, skus } = JSON.parse(body)
-      assert.equal(api_token, 'token-fixy')
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ status: 'ok',
-        data: skus.includes('SKU-MAX') ? [{ articulo_sku: 'SKU-MAX', stock_actual: fixy.stock, stock_total: fixy.stock }] : [] }))
-    })
-    Object.assign(process.env, { FIXY_API_TOKEN: 'token-fixy', FIXY_API_URL: `http://127.0.0.1:${await listen(fixy.server)}` })
-    try {
-      ml.items.MLA1.seller_custom_field = 'SKU-MAX'
-      const before = stockOf()
-      fixy.stock = before + 20 // también cuenta ventas que todavía no preparó
-      await service.blocks.get('stock').round()
-      assert.equal(stockOf(), before, 'primera lectura: sólo marca')
-      assert.match(await (await panel('/panel/stock')).text(), new RegExp(`Fixy SKU-MAX: ${before + 20}`))
-      fixy.stock = before + 5
-      await service.blocks.get('stock').round()
-      assert.equal(stockOf(), before, 'los despachos no se restan')
-      fixy.stock = before + 17
-      await service.blocks.get('stock').round()
-      assert.equal(stockOf(), before + 12)
-      assert.deepEqual([ml.items.MLA2.available_quantity, ml.items.MLA3.available_quantity], [Math.floor((before + 12) / 2), Math.floor((before + 12) / 4)], 'los hijos también')
-      assert.ok(logs.some(l => /Fixy · SKU-MAX · ingreso \+12/.test(l)))
-      ml.orders[112] = { ...ml.orders[100], id: 112, status: 'paid', shipping: { id: 912 }, date_closed: new Date(clock).toISOString(), order_items: [{ item: { id: 'MLA1' }, quantity: 1 }] }
-      await hook(sale(112)); await service.idle()
-      ml.orders[112].status = 'cancelled'; ml.shipments[912] = 'shipped'
-      await hook(sale(112)); await service.idle()
-      assert.match(await failed(panel('/panel/stock/devolucion', { cuenta: '7', venta: '112' })), /lo suma Fixy/)
-      assert.equal(stockOf(), before + 11, 'la devolución no se suma dos veces')
-      // Fixy por debajo del panel (cancelación ya preparada, unidad rota): la familia baja a Fixy y los avisos también;
-      // cuando Fixy la reingresa, suma una sola vez.
-      fixy.stock = before + 3
-      await service.blocks.get('stock').round()
-      assert.equal(stockOf(), before + 3, 'nunca por encima de Fixy')
-      const page = await (await panel('/panel/stock')).text()
-      assert.match(page, /8 faltan en el depósito/, 'lo que tenía de más queda anotado')
-      assert.match(page, /<th>SKU<\/th>[\s\S]*<td>SKU-MAX<\/td>/, 'descontado por día con el SKU')
-      assert.equal(ml.items.MLA3.available_quantity, Math.floor((before + 3) / 4))
-      assert.ok(logs.some(l => /Fixy · SKU-MAX · el depósito tiene \d+ y el panel \d+ · .* → /.test(l)))
-      fixy.stock = before + 4
-      await service.blocks.get('stock').round()
-      assert.equal(stockOf(), before + 4, 'el reingreso suma una vez')
-      assert.match(await (await panel('/panel/stock')).text(), /7 faltan en el depósito/, 'el reingreso descuenta lo que faltaba')
-      // Cancelación sin despachar: si Fixy todavía cuenta la unidad vuelve enseguida; si ya la había preparado, no se
-      // ofrece hasta que Fixy la reingrese (21/12: Mercado Libre mostró 3 con 1 en el depósito).
-      const cancelar = async (id, preparada) => {
-        ml.orders[id] = { ...ml.orders[100], id, status: 'paid', shipping: { id: 800 + id }, date_closed: new Date(clock).toISOString(), order_items: [{ item: { id: 'MLA1' }, quantity: 2 }] }
-        await hook(sale(id)); await service.idle()
-        if (preparada) { fixy.stock -= 2; await service.blocks.get('stock').round() }
-        assert.equal(stockOf(), before + 2)
-        ml.orders[id].status = 'cancelled'; ml.shipments[800 + id] = 'ready_to_ship'
-        await hook(sale(id)); await service.idle()
-      }
-      await cancelar(160, false)
-      assert.equal(stockOf(), before + 4, 'Fixy no la había preparado: vuelve enseguida')
-      await cancelar(161, true)
-      assert.equal(stockOf(), before + 2, 'ya preparada: espera el reingreso')
-      assert.match(await (await panel('/panel/stock')).text(), /9 faltan en el depósito/)
-      fixy.stock += 2
-      await service.blocks.get('stock').round()
-      assert.equal(stockOf(), before + 4, 'suma una sola vez, al reingresarla')
-      assert.match(await (await panel('/panel/stock')).text(), /7 faltan en el depósito/)
-      // Fixy desconectado (sin lecturas hace más de 2 días, aunque quede el token): no se muestra ni frena una cancelación.
-      { const d = new DatabaseSync(config.database); d.prepare('UPDATE fixy SET seen=0, at=?').run(clock - 3 * 86400000); d.close() }
-      ml.orders[162] = { ...ml.orders[100], id: 162, status: 'paid', shipping: { id: 962 }, date_closed: new Date(clock).toISOString(), order_items: [{ item: { id: 'MLA1' }, quantity: 2 }] }
-      await hook(sale(162)); await service.idle()
-      assert.equal(stockOf(), before + 2)
-      ml.orders[162].status = 'cancelled'; ml.shipments[962] = 'ready_to_ship'
-      await hook(sale(162)); await service.idle()
-      assert.equal(stockOf(), before + 4, 'vuelve entera, sin el tope de Fixy')
-      assert.doesNotMatch(await (await panel('/panel/stock')).text(), /faltan en el depósito|Fixy SKU-MAX/)
-      await panel('/panel/stock/resumen', { cuenta: '7', disp_1: String(before) }); await service.idle()
-    } finally {
-      delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_URL
-      fixy.server.close()
-    }
-
     // Importar el archivo del editor: todo o nada, y los avisos quedan con stock ÷ factor.
     const report = { consultado: Math.floor(clock / 1000) - 60, grupos: [{ grupo: 'Importado', packs_disponibles: 21, vinculos: [{ aviso: 'MLA5', variante: null, factor: 2 }] }] }
     const bad = { grupos: [...report.grupos, { grupo: 'Roto', packs_disponibles: 1, vinculos: [{ aviso: 'x', factor: 1 }] }] }
@@ -673,7 +593,7 @@ test('venta, duplicado, cancelación, aviso por correo, renovación, ronda y rei
 })
 
 // Otro canal (la tienda web) vende del mismo stock: avisa ventas y cancelaciones por pedido y lee el saldo.
-test('canal web: venta y cancelación una sola vez, saldo por SKU y Fixy con el token de cada cuenta', async () => {
+test('canal web: venta y cancelación una sola vez, saldo por SKU', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'canal-'))
   const ml = fakeMercadoLibre()
   ml.items.MLA1.seller_custom_field = '1656F-MAX'
@@ -698,16 +618,6 @@ test('canal web: venta y cancelación una sola vez, saldo por SKU y Fixy con el 
     await service.idle()
     return { status: r.status, body: await r.json().catch(() => null) }
   }
-  const fixy = { stock: 50, tokens: [] }
-  fixy.server = createServer(async (req, res) => {
-    let body = ''
-    for await (const c of req) body += c
-    const { api_token, skus } = JSON.parse(body)
-    fixy.tokens.push(api_token)
-    // Cada cuenta de Fixy ve sólo sus SKU: con el token de otra cuenta no hay filas.
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ status: 'ok',
-      data: api_token === 'token-masterpet' && skus.includes('1656F-MAX') ? [{ articulo_sku: '1656F-MAX', stock_actual: fixy.stock }] : [] }))
-  })
   try {
     const go = new URL((await panel('/panel/conectar')).headers.get('location'))
     await panel(`/panel/oauth?code=abc&state=${go.searchParams.get('state')}`)
@@ -751,39 +661,13 @@ test('canal web: venta y cancelación una sola vez, saldo por SKU y Fixy con el 
     assert.equal(other.prepare("SELECT returned FROM sales WHERE account='8'").get().returned, 0)
     other.exec("DELETE FROM sales WHERE account='8'; DELETE FROM accounts WHERE id='8'")
 
-    // Fixy con el token de la cuenta (FIXY_API_TOKEN_<cuenta>), no el general: el despacho de una venta web
-    // no descuenta otra vez y lo que entra al depósito suma.
-    Object.assign(process.env, { FIXY_API_TOKEN: 'token-suplify', FIXY_API_URL: `http://127.0.0.1:${await listen(fixy.server)}` })
-    await service.blocks.get('stock').round()
-    assert.deepEqual(fixy.tokens, [])
-    process.env.FIXY_API_TOKEN_7 = 'token-masterpet'
-    await service.blocks.get('stock').round()
-    assert.deepEqual(fixy.tokens, ['token-masterpet'])
-    await canal('venta', { pedido: 'order_03', items: [{ sku: '1656F-MAX', unidades: 4 }] })
-    assert.deepEqual(shown(), [16, 8])
-    fixy.stock = 46
-    await service.blocks.get('stock').round()
-    assert.deepEqual(shown(), [16, 8], 'el despacho no descuenta otra vez')
-    fixy.stock = 56
-    await service.blocks.get('stock').round()
-    assert.deepEqual(shown(), [26, 13])
-
     // Una venta que llega cuando ya falta mercadería sólo devuelve lo que llegó a descontar.
     await canal('venta', { pedido: 'order_04', items: [{ sku: '1656F-MAX', unidades: 30 }] })
     assert.deepEqual(shown(), [0, 0])
     await canal('cancelacion', { pedido: 'order_04' })
-    assert.deepEqual(shown(), [26, 13])
-
-    // Pedido web cancelado cuando el depósito ya lo había preparado: tampoco supera a Fixy.
-    await canal('venta', { pedido: 'order_05', items: [{ sku: '1656F-MAX', unidades: 4 }] })
-    fixy.stock = 22
-    await service.blocks.get('stock').round()
-    await canal('cancelacion', { pedido: 'order_05' })
-    assert.deepEqual(shown(), [22, 11])
+    assert.deepEqual(shown(), [20, 10])
   } finally {
     other.close()
-    delete process.env.FIXY_API_TOKEN; delete process.env.FIXY_API_TOKEN_7; delete process.env.FIXY_API_URL
-    fixy.server.close()
     await service.close().catch(() => {})
     ml.server.close()
     await rm(dir, { recursive: true, force: true })
@@ -1154,7 +1038,7 @@ test('bloques desde GitHub: versión fija, sólo de la cuenta dueña, copia guar
   }
 })
 
-test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la ganancia real', async () => {
+test('inicio: envíos Flex y drop-off, lo que deja Mercado Libre y la ganancia real', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'inicio-'))
   const ml = fakeMercadoLibre()
   const mlPort = await listen(ml.server)
@@ -1193,7 +1077,7 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     ml.search = [501, 502, 503, 504]
     ml.logistic = { 951: 'self_service', 952: 'xd_drop_off', 953: 'self_service' }
     ml.city = { 951: 'Lanús', 953: 'Villa Desconocida' }
-    ml.costs = { 951: { gross_amount: 4990, senders: [{ user_id: 7, cost: 0, compensation: 0 }] }, 952: { gross_amount: 7490, senders: [{ user_id: 7, cost: 2500, compensation: 0 }] },
+    ml.costs = { 951: { gross_amount: 9980, senders: [{ user_id: 7, cost: 4491, save: 499, compensation: 0 }] }, 952: { gross_amount: 7490, senders: [{ user_id: 7, cost: 2500, compensation: 0 }] },
       953: { gross_amount: 3000, senders: [{ user_id: 7, cost: 0, compensation: 0 }] } }
     const charge = (sub, amount) => ({ charge_info: { detail_sub_type: sub, detail_amount: amount, transaction_detail: sub === 'CVFV' ? 'Cargo por vender' : 'Costo por unidad vendida' }, discount_info: { discount_amount: 0 } })
     ml.billing = [{ order_id: 501, details: [charge('CVFV', 12924.95), charge('CVFF', 13700)], payment_info: [{ tax_details: [{ original_amount: 79.16, refunded_amount: 0 }] }] },
@@ -1205,7 +1089,11 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     ml.accountDetails = [detail(1, 'PADS', 10000), detail(2, 'BPAD', 2000), detail(3, 'CVFV', 12924.95, 501),
       { ...detail(4, 'CESM', 15999), charge_info: { ...detail(4, 'CESM', 15999).charge_info, transaction_detail: 'Cargo por mantenimiento de Mi página' } },
       { ...detail(5, 'BESM', 15999), charge_info: { ...detail(5, 'BESM', 15999).charge_info, transaction_detail: 'Anulación del cargo por mantenimiento de Mi página' } }]
+    // Publicidad: el cargo del 1/11 es del 31/10; lo de ayer y hoy sin cobrar sale de las campañas, más IVA.
+    ml.accountDetails.push({ ...detail(6, 'PADS', 7000), charge_info: { ...detail(6, 'PADS', 7000).charge_info, creation_date_time: '2026-11-01T05:40:00' } })
+    ml.ads = { '2026-11-22': 1000, '2026-11-23': 200 }
     await inicio.sync()
+    await panel('/panel/inicio/envios', { cuenta: '7', desde: '2026-11-01', 'tarifa_CABA': '5.233', 'tarifa_GBA 1': '8.250', 'tarifa_GBA 2': '9.665', 'tarifa_GBA 3': '11.062' })
 
     // Costos: $3.600 por unidad de la familia, embalaje $1.815 por venta y monotributo $30.400 por mes.
     await panel('/panel/inicio/costos', { cuenta: '7', familia_1: '3600', nombre_1: 'Embalaje', monto_1: '1.815', cada_1: 'venta', activo_1: 'on',
@@ -1214,10 +1102,10 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     const november = inicio.period(new URLSearchParams({ periodo: 'rango', desde: '2026-11-01', hasta: '2026-11-30' }))
     let e = inicio.economics('7', november.from, november.to)
     assert.equal(e.revenue, 11498720)
-    // Lo que deja Mercado Libre: comisiones, cargos fijos, retenciones, envío drop-off y el 10 % del envío Flex desde el umbral (estimado).
-    assert.equal(e.pocket, 11498720 - 1553710 - 1644000 - 7916 - (250000 - 49900) - 800000)
-    assert.deepEqual(e.cuenta.map(c => [c.name, c.value]), [['Publicidad Product Ads', 800000], ['Mantenimiento de Mi página', 0]], 'la anulación resta en el mismo renglón y el cargo de una venta no se cuenta dos veces')
-    assert.equal(e.fixyTotal, 825000, 'Lanús es GBA 1')
+    // Lo que deja Mercado Libre: comisiones, cargos fijos, retenciones, envío drop-off y el 10 % de la tarifa Flex, que Mercado Libre paga desde $33.000.
+    assert.equal(e.pocket, 11498720 - 1553710 - 1644000 - 7916 - (250000 - 49900) - 945200)
+    assert.deepEqual(e.cuenta.map(c => [c.name, c.value]), [['Publicidad Product Ads', 945200], ['Mantenimiento de Mi página', 0]], 'la anulación resta en el mismo renglón y el cargo de una venta no se cuenta dos veces')
+    assert.equal(e.carrierTotal, 825000, 'Lanús es GBA 1')
     assert.equal(e.cogs, 5 * 360000 + 2 * 360000)
     assert.equal(e.real, e.pocket - 825000 - 2520000 - 3 * 181500 - 3000000)
     assert.deepEqual([e.missingCost, e.missingZones.size, e.pending], [1, 1, 1])
@@ -1274,7 +1162,7 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     assert.match(resumen, /1 venta\(s\) sin costo de mercadería/)
     const envios = await (await panel('/panel/inicio?' + q + '&ver=envios')).text()
     assert.match(envios, /Gastado en envíos<\/span><b>\$10\.251<\/b>/, '7.751 Flex (8.250 − 499) + 2.500 drop-off')
-    assert.match(envios, /Fixy \$8\.250 − Mercado Libre \$499 \(estimado\)/)
+    assert.match(envios, /Logística \$8\.250 − Mercado Libre \$499</)
     const soloDrop = await (await panel('/panel/inicio?' + q + '&ver=envios&log=dropoff')).text()
     assert.match(soloDrop, /Gastado en envíos<\/span><b>\$2\.500<\/b>/)
     const bolsillo = await (await panel('/panel/inicio?' + q + '&ver=ganancia&modo=bolsillo')).text()
@@ -1337,10 +1225,24 @@ test('inicio: envíos Flex con Fixy y drop-off, lo que deja Mercado Libre y la g
     delete ml.orders[505]; ml.search = [501, 502, 503, 504]
 
     // Una localidad nueva se asigna una vez: Flex debajo del umbral cobra el 100 % del envío de Mercado Libre.
-    await panel('/panel/inicio/envios', { cuenta: '7', 'tarifa_CABA': '5.233', 'tarifa_GBA 1': '8.250', 'tarifa_GBA 2': '9.665', 'tarifa_GBA 3': '11.062', 'zona:Villa Desconocida': 'GBA 2' })
+    await panel('/panel/inicio/envios', { cuenta: '7', desde: '2026-11-01', 'tarifa_CABA': '5.233', 'tarifa_GBA 1': '8.250', 'tarifa_GBA 2': '9.665', 'tarifa_GBA 3': '11.062', 'zona:Villa Desconocida': 'GBA 2' })
     e = inicio.economics('7', november.from, november.to)
     assert.equal(e.missingZones.size, 0)
     assert.equal(e.sales.find(s => s.order_id === '503').ship, 966500 - 300000)
+    // Otra logística desde el 23: los envíos que ya salieron conservan su costo. Sin precio cuenta la tarifa de Mercado Libre: cubre
+    // el 100 % si el producto sale menos de $33.000 y el 10 % desde ahí.
+    const flexDe = () => inicio.economics('7', november.from, november.to).sales.filter(s => s.kind === 'flex' && !s.shared).map(s => s.ship)
+    const antes = flexDe()
+    await panel('/panel/inicio/envios', { cuenta: '7', desde: '2026-11-25', 'tarifa_CABA': '' })
+    assert.deepEqual(flexDe(), antes)
+    await panel('/panel/inicio/envios', { cuenta: '7', desde: '2026-11-01', 'tarifa_CABA': '' })
+    assert.deepEqual(flexDe().sort(), [0, 499000 - 49900])
+    // Un gasto con último día no cuenta en las ventas siguientes.
+    const embalaje = () => inicio.economics('7', november.from, november.to).custom.find(c => c.name === 'Embalaje').value
+    assert.equal(embalaje(), 4 * 181500)
+    await panel('/panel/inicio/costos', { ...gastos, hasta_1: '2026-11-22' })
+    assert.equal(embalaje(), 3 * 181500, 'la venta del 23 ya no lo paga')
+    assert.match(await (await panel('/panel/inicio?cuenta=7&ver=costos')).text(), /name="hasta_1" value="2026-11-22"/)
   } finally {
     await service.close().catch(() => {})
     ml.server.close()

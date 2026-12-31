@@ -15,7 +15,6 @@ export default function stock(ctx) {
     CREATE TABLE IF NOT EXISTS sales(account TEXT NOT NULL, order_id TEXT NOT NULL, group_id INTEGER NOT NULL, group_name TEXT NOT NULL,
       units INTEGER NOT NULL, before INTEGER NOT NULL, after INTEGER NOT NULL, at INTEGER NOT NULL, returned INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(account, order_id, group_id));
-    CREATE TABLE IF NOT EXISTS fixy(sku TEXT PRIMARY KEY, seen INTEGER NOT NULL, at INTEGER NOT NULL);
     -- SQLite reusa el id de la última familia: al borrarla (también al quitar la cuenta) sus ventas abiertas quedan con id
     -- negativo, sin familia, y una cancelación vieja nunca suma a otra. Importar una familia del mismo nombre las vuelve a enlazar.
     -- OR REPLACE: si ya había una venta sin familia con ese id (de otra familia borrada antes), queda la más nueva.
@@ -45,23 +44,16 @@ export default function stock(ctx) {
   const groupRow = q('SELECT * FROM groups WHERE id=?')
   // returned: 0 = vendida, 1 = volvió al stock, 2 = devolución en camino (se suma cuando llega al depósito).
   if (!q("SELECT 1 FROM pragma_table_info('sales') WHERE name='return_checked'").get()) db.exec('ALTER TABLE sales ADD COLUMN return_checked INTEGER NOT NULL DEFAULT 0')
-  // Faltan en el depósito: lo que la familia tenía de más que Fixy al bajarla a Fixy (una cancelación ya preparada que
-  // no se reingresó, una unidad rota o perdida). Una subida de Fixy que no pasa de eso es un reingreso y lo descuenta;
-  // una más grande es mercadería nueva y no lo borra.
-  if (!q("SELECT 1 FROM pragma_table_info('groups') WHERE name='missing'").get()) db.exec('ALTER TABLE groups ADD COLUMN missing INTEGER NOT NULL DEFAULT 0')
   const leftWarehouse = async (api, account, order) => {
     if (!order.shipping?.id) return false
     const s = await api(account, `/shipments/${order.shipping.id}`)
     return ['shipped', 'delivered', 'not_delivered'].includes(s?.status)
   }
 
-  // Vuelve al stock lo de una cancelación sin despachar, sin pasar lo último que informó Fixy: si el depósito ya la había
-  // preparado, falta hasta que la reingrese (21/12: Mercado Libre mostró 3 durante un minuto con 1 en el depósito).
+  // Vuelve al stock lo de una cancelación sin despachar.
   function volver(g, n) {
-    const tope = viaFixy(g.id) ? q('SELECT MIN(f.seen) AS n FROM listings l JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1').get(g.id).n : Infinity
-    const to = Math.max(g.stock, Math.min(g.stock + n, tope)), falta = g.stock + n - to
-    q('UPDATE groups SET stock=?, missing=missing+? WHERE id=?').run(to, falta, g.id)
-    return `+${to - g.stock} u · stock ${g.stock} → ${to}${falta ? ` · ${falta} u esperan que Fixy las reingrese` : ''}`
+    q('UPDATE groups SET stock=stock+? WHERE id=?').run(n, g.id)
+    return `+${n} u · stock ${g.stock} → ${g.stock + n}`
   }
 
   // fast: la venta llegó por aviso y sus consultas pasan antes que el trabajo de fondo.
@@ -123,7 +115,6 @@ export default function stock(ctx) {
   // Devoluciones en camino: suman al stock cuando llegan al depósito del vendedor. Con reclamo, cuando el tramo
   // hacia la dirección del vendedor figura entregado (también devoluciones parciales); sin reclamo, cuando el envío
   // figura devuelto (not_delivered/returned). Se revisa cada 6 horas en la ronda.
-  // ponytail: sin confirmar contra el stock de Fixy; sumar esa comprobación cuando su API informe unidades.
   async function arrivedUnits(account, orderId) {
     const claims = (await ml(account, `/post-purchase/v1/claims/search?order_id=${orderId}`).catch(() => null))?.data ?? []
     for (const c of claims) {
@@ -146,18 +137,11 @@ export default function stock(ctx) {
     }
     return false
   }
-  // Familia conectada a Fixy: sus ingresos (también las devoluciones que llegan al depósito) los suma Fixy.
-  // En instalaciones con canal web, cada vendedor necesita su propio token de Fixy.
-  const fixyToken = account => process.env[`FIXY_API_TOKEN_${account}`] || (ctx.channelAccount ? undefined : process.env.FIXY_API_TOKEN)
-  // Si Fixy no se lee hace 2 días está desconectado: las devoluciones y cancelaciones vuelven al stock sin esperarlo.
-  const viaFixy = groupId => !!fixyToken(groupRow.get(groupId)?.account) &&
-    !!q('SELECT 1 FROM listings l JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1 AND f.at > ?').get(groupId, now() - 2 * 86400000)
   async function creditReturn(account, orderId, partial = null) {
     const rows = q('SELECT * FROM sales WHERE account=? AND order_id=? AND returned=2').all(account, String(orderId))
     let added = 0
     for (const sale of rows) {
-      const fixy = viaFixy(sale.group_id)
-      const units = fixy ? 0 : partial ? Math.min(sale.units, partial.get(sale.group_id) ?? 0) : sale.units
+      const units = partial ? Math.min(sale.units, partial.get(sale.group_id) ?? 0) : sale.units
       const g = tx(() => {
         const row = groupRow.get(sale.group_id)
         if (!q('UPDATE sales SET returned=1 WHERE account=? AND order_id=? AND group_id=? AND returned=2').run(account, String(orderId), sale.group_id).changes) return null
@@ -167,7 +151,7 @@ export default function stock(ctx) {
       })
       if (g) {
         added += units
-        log(`venta ${orderId} · devolución recibida · ${g.name} · ${fixy ? 'la suma Fixy cuando la ingresa' : `+${units} u · stock ${g.stock} → ${g.stock + units}`}`)
+        log(`venta ${orderId} · devolución recibida · ${g.name} · +${units} u · stock ${g.stock} → ${g.stock + units}`)
         await syncGroup(g.id)
       }
     }
@@ -223,7 +207,7 @@ export default function stock(ctx) {
     for (const r of rows) {
       const item = items.get(r.item)
       const thumb = String(item?.secure_thumbnail || item?.thumbnail || '').replace(/^http:/, 'https:')
-      // SKU del vendedor (el de Fixy): el de la variante si la hay, si no el del aviso.
+      // SKU del vendedor: el de la variante si la hay, si no el del aviso.
       const own = r.variation ? item?.variations?.find(x => String(x.id) === r.variation) : item
       const sku = String(own?.seller_custom_field || own?.attributes?.find(a => a.id === 'SELLER_SKU')?.value_name || '').trim().slice(0, 100)
       // family_id: los productos de una misma publicación con variantes (por ejemplo 10 y 80 paños).
@@ -285,54 +269,7 @@ export default function stock(ctx) {
     log(`${g.name} · stock ${g.stock}: correo de stock bajo enviado`)
   }
 
-  // Fixy (fixyToken): si el depósito informa más unidades del SKU de un padre (×1), la diferencia se suma
-  // a su familia y los avisos se actualizan. Las bajas de Fixy no se restan (las ventas ya bajan el stock desde
-  // Mercado Libre, y Fixy descuenta recién al preparar), pero la familia nunca queda por encima de Fixy: si Fixy tiene
-  // menos, baja a lo que tiene Fixy (una cancelación ya preparada, una unidad rota o faltante). Sin esto, Mercado Libre
-  // vende una unidad que el depósito no despacha (20/12). La primera lectura de cada SKU marca desde dónde contar.
-  // ponytail: un ingreso y un despacho en la misma ronda se compensan (suma de menos, nunca de más); medir por
-  // movimientos si Fixy los publica.
-  async function fixyRound() {
-    const bySku = new Map()
-    for (const r of parents.all()) bySku.set(r.sku, [...(bySku.get(r.sku) ?? []), r])
-    for (const [sku, rows] of bySku) if (rows.length > 1) { log(`Fixy · ${sku} es padre en varias familias: no se suma`); bySku.delete(sku) }
-    const byToken = new Map()
-    for (const [sku, [r]] of bySku) {
-      const token = fixyToken(r.account)
-      if (token) byToken.set(token, [...(byToken.get(token) ?? []), sku])
-    }
-    for (const [token, skus] of byToken) {
-      try { await fixyAccount(token, skus, sku => bySku.get(sku)?.[0]?.group_id) } catch (e) { log(`error · stock de Fixy · ${e.message}`) }
-    }
-  }
-  async function fixyAccount(token, skus, groupOf) {
-    // ponytail: hasta 100 SKU por consulta (límite de Fixy); paginar si alguna vez hay más padres.
-    const response = await fetch((process.env.FIXY_API_URL || 'https://argentina.fixylogistica.com/api/v2') + '/consultarStock', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(15000),
-      body: JSON.stringify({ api_token: token, skus: skus.slice(0, 100) }) })
-    const data = await response.json().catch(() => null)
-    if (!response.ok || data?.status !== 'ok' || !Array.isArray(data.data)) throw new Error(`Fixy respondió ${response.status}`)
-    for (const row of data.data) {
-      const sku = String(row?.articulo_sku ?? ''), units = row?.stock_actual
-      const groupId = skus.includes(sku) && groupOf(sku)
-      if (!groupId || !Number.isSafeInteger(units) || units < 0) continue
-      const up = tx(() => {
-        const seen = q('SELECT seen FROM fixy WHERE sku=?').get(sku)?.seen
-        q('INSERT INTO fixy(sku, seen, at) VALUES(?,?,?) ON CONFLICT(sku) DO UPDATE SET seen=excluded.seen, at=excluded.at').run(sku, units, now())
-        const g = groupRow.get(groupId), n = Math.max(0, units - (seen ?? units)), to = Math.min(units, g.stock + n)
-        if (to === g.stock) return null
-        q('UPDATE groups SET stock=?, missing=max(0, missing + ?) WHERE id=?').run(to, n ? (n <= g.missing ? -n : 0) : g.stock - to, groupId)
-        return { g, n, to }
-      })
-      if (up) {
-        log(up.n ? `Fixy · ${sku} · ingreso +${up.n} · ${up.g.name} · stock ${up.g.stock} → ${up.to}`
-          : `Fixy · ${sku} · el depósito tiene ${units} y el panel ${up.g.stock} · ${up.g.name} · stock ${up.g.stock} → ${up.to}`)
-        await syncGroup(groupId)
-      }
-    }
-  }
-
-  // SKU de los padres (×1) con stock cargado: el de Fixy, que comparten la tienda web y la cuenta de Mercado Libre.
+  // SKU de los padres (×1) con stock cargado: el que comparten la tienda web y la cuenta de Mercado Libre.
   const parents = q("SELECT DISTINCT l.sku, l.group_id, g.account, g.stock FROM listings l JOIN groups g ON g.id=l.group_id WHERE l.factor=1 AND l.sku<>'' AND g.loaded_at>0")
   // Un SKU padre de una sola familia (si está en varias, no se sabe a cuál descontar).
   const single = account => {
@@ -342,7 +279,7 @@ export default function stock(ctx) {
 
   // Canal web (/canal/stock/...): la tienda vende del mismo stock. Cada venta queda en `sales` como «web:<pedido>»,
   // con la misma regla que las de Mercado Libre: una sola vez por pedido y la cancelación vuelve una sola vez.
-  // La tienda cancela sólo lo que no salió del depósito; lo que vuelve después lo suma Fixy al ingresarlo.
+  // La tienda cancela sólo lo que no salió del depósito; lo que vuelve después se suma a mano.
   async function channel({ method, path, data, account }) {
     if (!q('SELECT 1 FROM accounts WHERE id=? AND active=1').get(account)) {
       return { status: 503, body: { error: 'Cuenta del canal sin conexión activa' } }
@@ -430,7 +367,6 @@ export default function stock(ctx) {
       try { await roundAccount(a) } catch (e) { log(`error · ronda de la cuenta ${a.id} · ${e.message}`) }
       try { await checkReturns(a.id) } catch (e) { log(`error · devoluciones de la cuenta ${a.id} · ${e.message}`) }
     }
-    await fixyRound()
     save('ultima_ronda', now())
   }
   async function roundAccount(a) {
@@ -493,9 +429,9 @@ export default function stock(ctx) {
         const id = account(), order = String(f.get('venta') ?? '')
         if (!q('SELECT 1 FROM sales WHERE account=? AND order_id=? AND returned=2').get(id, order)) throw new Error('Esa devolución ya se sumó o no existe')
         const sinFamilia = q('SELECT 1 FROM sales WHERE account=? AND order_id=? AND returned=2 AND group_id NOT IN (SELECT id FROM groups)').get(id, order)
-        const added = await creditReturn(id, order)
+        await creditReturn(id, order)
         if (sinFamilia) throw new Error('La familia de esa venta ya no existe: sumá las unidades a mano')
-        return { ok: added ? `Devolución de la venta ${order} sumada al stock` : `Devolución de la venta ${order} marcada: el stock lo suma Fixy cuando la ingresa` }
+        return { ok: `Devolución de la venta ${order} sumada al stock` }
       }
       case '/panel/stock/resumen': {
         // Disponible para vender y aviso por correo de todas las familias de la cuenta, con la opción «a todas igual».
@@ -699,12 +635,10 @@ export default function stock(ctx) {
         </table>
       </details>`
 
-    // Debería tener: lo disponible, lo que vuelve por devoluciones en camino y lo que falta en el depósito
-    // (cancelaciones ya preparadas sin reingresar, roturas o pérdidas). Si Fixy no llega a ese número, falta mercadería.
+    // Debería tener: lo disponible y lo que vuelve por devoluciones en camino.
     const total = g => {
       const back = q('SELECT COALESCE(SUM(units), 0) AS n FROM sales WHERE group_id=? AND returned=2').get(g.id).n
-      const missing = viaFixy(g.id) ? g.missing : 0
-      return `<b>${g.stock + back + missing}</b>${back ? `<small>${back} volviendo</small>` : ''}${missing ? `<small class="aviso">${missing} faltan en el depósito</small>` : ''}`
+      return `<b>${g.stock + back}</b>${back ? `<small>${back} volviendo</small>` : ''}`
     }
     const summary = a => !groups.length ? '' : form('/panel/stock/resumen', hidden('cuenta', a.id) + `
       <div class="todas">
@@ -712,8 +646,7 @@ export default function stock(ctx) {
         <label class="check"><input type="checkbox" name="todas_aviso"> Mismo aviso por correo para todas</label><input name="aviso_todas" type="number" min="0" placeholder="con">
       </div>
       <div class="tabla"><table><tr><th>Familia</th><th>Cargado</th><th>Ahora</th><th>Debería tener</th><th>Disponible para vender</th><th>Avisarme por correo con</th></tr>
-      ${groups.map(g => `<tr><td>${esc(g.name)}${viaFixy(g.id) ? q("SELECT DISTINCT l.sku, f.seen FROM listings l LEFT JOIN fixy f ON f.sku=l.sku WHERE l.group_id=? AND l.factor=1 AND l.sku<>''").all(g.id)
-        .map(s => `<small>Fixy ${esc(s.sku)}: ${s.seen ?? 'sin leer'}</small>`).join('') : ''}${g.problem ? '<small class="aviso">Revisar abajo</small>' : ''}</td>
+      ${groups.map(g => `<tr><td>${esc(g.name)}${g.problem ? '<small class="aviso">Revisar abajo</small>' : ''}</td>
         <td>${g.loaded}<small>${date(g.loaded_at)}</small></td><td><b>${g.stock}</b><small>${g.loaded_at && g.loaded >= g.stock ? `${g.loaded - g.stock} vendidas` : ''}</small></td>
         <td>${total(g)}</td>
         <td><input name="disp_${g.id}" type="number" min="0" placeholder="${g.stock}"></td>
