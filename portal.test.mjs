@@ -1163,6 +1163,13 @@ test('inicio: envíos Flex y drop-off, lo que deja Mercado Libre y la ganancia r
     assert.match(filas[2], /^8;COMPRA8;COMPRA8;1;20\/11\/2026;/)
     assert.match(resumen, /aria-current="page">Inicio/)
     assert.match(resumen, /Ganancia real/)
+    // La ganancia de las ventas descuenta lo que depende de cada venta, no los gastos por mes o por año.
+    { const e = inicio.economics('7', november.from, november.to), fijos = e.custom.filter(c => c.fixed)
+      assert.ok(fijos.some(c => c.name === 'Monotributo' && c.value > 0) && !fijos.some(c => c.name === 'Embalaje'))
+      const ventas = await vista({ ver: 'ganancia', modo: 'ventas' })
+      const total = Math.round((e.real + fijos.reduce((t, c) => t + c.value, 0)) / 100) * 100
+      assert.match(ventas, new RegExp(`<small>Ganancia de las ventas</small><b class="">${money(total)}</b>`))
+      assert.match(ventas, /<\/i>Embalaje<[\s\S]*<\/i>Ganancia de las ventas</); assert.doesNotMatch(ventas, /<\/i>Monotributo</) }
     assert.match(resumen, /1 venta\(s\) sin costo de mercadería/)
     const envios = await (await panel('/panel/inicio?' + q + '&ver=envios')).text()
     assert.match(envios, /Gastado en envíos<\/span><b>\$10\.251<\/b>/, '7.751 Flex (8.250 − 499) + 2.500 drop-off')

@@ -282,7 +282,7 @@ export default function inicio(ctx) {
         anio: Math.round(c.amount * (end - from) / D / 365),
         porcentaje: Math.round(sum(list, s => s.total) * c.amount / 10000), ddjj: Math.round(sum(list, s => s.total) * c.amount / 10000) - perceived, flex: c.amount * trips(list, 'flex'),
         dropoff: c.amount * trips(list, 'dropoff') }[c.per] ?? 0
-      return { name: c.name, value }
+      return { name: c.name, value, fixed: ['mes', 'anio'].includes(c.per) }
     })
     const fees = { pct: sum(sales, s => s.fee_pct), fixed: sum(sales, s => s.fee_fixed), other: sum(sales, s => s.fee_other) }
     const taxes = sum(sales, s => s.taxes)
@@ -667,17 +667,21 @@ ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[
     }
 
     if (view === 'ganancia') {
-      const mode = params.get('modo') === 'bolsillo' ? 'bolsillo' : 'real'
+      const mode = ['bolsillo', 'ventas'].includes(params.get('modo')) ? params.get('modo') : 'real'
+      // Ganancia de las ventas: sin los gastos por mes y por año (monotributo, luz, expensas…), que se pagan igual se venda o no.
+      const custom = e.custom.filter(c => mode === 'real' || !c.fixed)
+      const result = { bolsillo: 'Te queda', ventas: 'Ganancia de las ventas', real: 'Ganancia real' }[mode]
       const parts = mode === 'bolsillo'
-        ? [['Comisión de Mercado Libre', e.fees.pct], ['Cargo fijo por unidad', e.fees.fixed], ['Otros cargos de Mercado Libre', e.fees.other], ['Envíos (Mercado Libre)', e.shipML], ['Retenciones', e.taxes], ...e.cuenta.map(c => [c.name, c.value]), ['Te queda', e.pocket]]
+        ? [['Comisión de Mercado Libre', e.fees.pct], ['Cargo fijo por unidad', e.fees.fixed], ['Otros cargos de Mercado Libre', e.fees.other], ['Envíos (Mercado Libre)', e.shipML], ['Retenciones', e.taxes], ...e.cuenta.map(c => [c.name, c.value]), [result, e.pocket]]
         : [['Comisión de Mercado Libre', e.fees.pct], ['Cargo fijo por unidad', e.fees.fixed], ['Otros cargos de Mercado Libre', e.fees.other], ['Envíos (Mercado Libre y logística)', e.shipML + e.carrierTotal],
-          ['Retenciones', e.taxes], ...e.cuenta.map(c => [c.name, c.value]), ['Mercadería', e.cogs], ...e.custom.filter(c => c.value).map(c => [c.name, c.value]), ['Ganancia real', e.real]]
+          ['Retenciones', e.taxes], ...e.cuenta.map(c => [c.name, c.value]), ['Mercadería', e.cogs], ...custom.filter(c => c.value).map(c => [c.name, c.value]),
+          [result, e.pocket - e.carrierTotal - e.cogs - custom.reduce((t, c) => t + c.value, 0)]]
       // Con pérdida, los gastos superan lo facturado: la torta se reparte sobre el total de gastos para cerrar el círculo.
       const total = Math.max(1, e.revenue, parts.reduce((t, [, v]) => t + Math.max(0, v), 0))
       const palette = ['#c2703d', '#d9a066', '#8f6a4a', '#6f8f8a', '#9b8fb0', '#b5838d', '#7a9e7e', '#c9b458', '#8aa1b1', '#a57c52', '#6d7f99', '#b39a7c']
       let angle = 0
       const slices = parts.filter(([, v]) => v > 0).map(([name, v], i) => {
-        const last = name === 'Te queda' || name === 'Ganancia real'
+        const last = name === result
         const color = last ? 'var(--bien)' : palette[i % palette.length]
         const from = angle; angle += v / total * 360
         return { name, v, color, from, to: angle, last }
@@ -686,12 +690,13 @@ ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[
       return head + `
 <div class="ini-modo" role="group" aria-label="Qué ganancia ver">
   <a data-swap href="${esc(keep({ modo: 'bolsillo' }))}" ${mode === 'bolsillo' ? 'aria-current="page"' : ''}>Lo que deja Mercado Libre</a>
+  <a data-swap href="${esc(keep({ modo: 'ventas' }))}" ${mode === 'ventas' ? 'aria-current="page"' : ''}>Ganancia de las ventas</a>
   <a data-swap href="${esc(keep({ modo: null }))}" ${mode === 'real' ? 'aria-current="page"' : ''}>Ganancia real</a>
 </div>
-<p class="ini-nota">${mode === 'bolsillo' ? 'Lo facturado menos lo que descuenta Mercado Libre: comisión, cargo fijo, envío y retenciones. Es lo que te deposita.' : 'Después de pagar todo lo del negocio: Mercado Libre, logística, mercadería y los gastos de Costos. No descuenta ocio ni inversiones: eso sale de acá.'}</p>
+<p class="ini-nota">${mode === 'bolsillo' ? 'Lo facturado menos lo que descuenta Mercado Libre: comisión, cargo fijo, envío y retenciones. Es lo que te deposita.' : mode === 'ventas' ? 'Después de pagar comisiones, impuestos, publicidad, logística, embalaje y mercadería. No cuenta los gastos por mes o por año de Costos, como monotributo, luz y expensas.' : 'Después de pagar todo lo del negocio: Mercado Libre, logística, mercadería y los gastos de Costos. No descuenta ocio ni inversiones: eso sale de acá.'}</p>
 <div class="ini-torta-zona">
   <div class="ini-torta" role="img" aria-label="Reparto de lo facturado" style="background:conic-gradient(${slices.map(s => `${s.color} ${s.from.toFixed(2)}deg ${s.to.toFixed(2)}deg`).join(',') || 'var(--linea) 0deg 360deg'}${angle < 360 ? `,var(--linea) ${angle.toFixed(2)}deg 360deg` : ''})">
-    <div><small>${mode === 'bolsillo' ? 'Te queda' : loss ? 'Pérdida' : 'Ganancia real'}</small><b class="${loss ? 'aviso' : ''}">${money(parts.at(-1)[1])}</b><small>${pct(parts.at(-1)[1], e.revenue)} de ${money(e.revenue)}</small></div>
+    <div><small>${loss && mode !== 'bolsillo' ? 'Pérdida' : result}</small><b class="${loss ? 'aviso' : ''}">${money(parts.at(-1)[1])}</b><small>${pct(parts.at(-1)[1], e.revenue)} de ${money(e.revenue)}</small></div>
   </div>
   <div class="tabla"><table class="ini-leyenda"><tr><th>Concepto</th><th>Monto</th><th>De lo facturado</th></tr>
   <tr><td>Facturado</td><td><b>${money(e.revenue)}</b></td><td>100 %</td></tr>
@@ -828,6 +833,6 @@ details.ini-panel summary h2{margin:0}
 .ini-leyenda td:nth-child(2),.ini-leyenda td:nth-child(3){font-variant-numeric:tabular-nums;white-space:nowrap}.ini-total td{font-weight:700;border-top:2px solid var(--linea)}
 .ini-tarifas{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:8px 0}
 .ini-panel h3{font-size:14px;margin:14px 0 4px}
-@media (max-width:720px){.ini-recorridos>li{grid-template-columns:1fr;gap:6px}.ini-torta-zona{grid-template-columns:1fr}.ini-torta{width:240px;margin:0 auto}.ini-cifras b{font-size:24px}.ini-vistas{width:100%}.ini-vistas a{flex:1;text-align:center;padding:9px 6px}
+@media (max-width:720px){.ini-recorridos>li{grid-template-columns:1fr;gap:6px}.ini-torta-zona{grid-template-columns:1fr}.ini-torta{width:240px;margin:0 auto}.ini-cifras b{font-size:24px}.ini-vistas,.ini-modo{width:100%}.ini-vistas a,.ini-modo a{flex:1;text-align:center;padding:9px 6px}
   .ini-leyenda tr{flex-wrap:nowrap}main .ini-leyenda td[data-l]::before{display:none}.ini-leyenda td{flex:0 0 auto;text-align:right}.ini-leyenda td:nth-child(3){width:52px}
   .ini-leyenda td:first-child{display:flex;flex:1 1 auto;text-align:left}.ini-torta b{font-size:20px}}`
