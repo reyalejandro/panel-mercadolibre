@@ -722,7 +722,7 @@ ${q('SELECT * FROM costos ORDER BY id').all().map(c => `<tr><td><input name="nom
 <button formaction="/panel/inicio/costos">Guardar costos</button></section></form>
 <form method="post" action="/panel/inicio/envios">${hidden('cuenta', shown.id)}
 <section class="ini-panel"><h2>Envíos Flex con Tornus</h2><p class="ini-nota">Si el producto sale menos de $33.000, Mercado Libre cubre el 100 % de su tarifa; desde $33.000, el 10 %. Lo que paga en cada envío se lee de Mercado Libre.</p>
-<p class="ini-nota">Cargá lo que cobra Tornus por zona, con IVA. Una zona vacía cuenta la tarifa de Mercado Libre: los de menos de $33.000 quedan en $0. Los envíos anteriores a la fecha no cambian.</p>
+<p class="ini-nota">Cargá lo que cobra Tornus por zona. Una zona vacía cuenta la tarifa de Mercado Libre: los de menos de $33.000 quedan en $0. Los envíos anteriores a la fecha no cambian.</p>
 <div class="ini-tarifas">${['CABA', 'GBA 1', 'GBA 2', 'GBA 3'].map(z => `<label>${z}${input('tarifa_' + z, flex?.prices[z])}</label>`).join('')}
   <label>Desde el día<input type="date" name="desde" value="${ymdAR(flex?.from ?? now())}"></label></div>
 ${unknown.length ? `<h3>Localidades sin zona</h3><p class="ini-nota">Elegí la zona una sola vez; queda guardada.</p><div class="ini-tarifas">${unknown.map(c => `<label>${esc(c || 'sin localidad')}<select name="zona:${esc(c)}"><option value="">elegir…</option>${['CABA', 'GBA 1', 'GBA 2', 'GBA 3', 'Fuera de zona'].map(z => `<option>${z}</option>`).join('')}</select></label>`).join('')}</div>` : ''}
