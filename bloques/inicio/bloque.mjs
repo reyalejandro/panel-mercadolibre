@@ -80,14 +80,6 @@ export default function inicio(ctx) {
   // Lo que cobra la logística por zona, con el día desde el que rige: cargar una tarifa nueva no cambia los envíos anteriores.
   // Una zona sin precio cuenta la tarifa de Mercado Libre.
   const tariffs = () => JSON.parse(setting('flex_tarifas', '[]'))
-  if (!setting('flex_tarifas', '')) {
-    // MIGRACION: lo de la logística anterior queda para los envíos que ya salieron.
-    if (has('zonas_fixy')) db.exec('INSERT OR IGNORE INTO zonas_flex SELECT * FROM zonas_fixy')
-    const old = q('SELECT 1 FROM ventas_economia').get() ? [{ from: 0, prices: { CABA: 523300, 'GBA 1': 825000, 'GBA 2': 966500, 'GBA 3': 1106200, ...JSON.parse(setting('fixy_tarifas', '{}')) } }] : []
-    save('flex_tarifas', JSON.stringify([...old, { from: Date.parse('2026-12-31T00:00:00-03:00'), prices: {} }]))
-    db.exec(`UPDATE ventas_economia SET ship_list=CASE WHEN ship_seller>0 THEN ship_list/2 ELSE ship_list END,
-      flex_comp=CASE WHEN ship_seller>0 THEN max(0, ship_list/2-ship_seller) ELSE ship_list END, ship_seller=0 WHERE logistic='self_service'`)
-  }
 
   // ---- Sincronización: ventas de los últimos 60 días con sus cargos, envío y retenciones exactos de Mercado Libre.
   // ponytail: dos consultas por venta nueva (costos y destino del envío) y la facturación de a 50; con miles de ventas por día, paginar por fecha.
