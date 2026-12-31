@@ -28,8 +28,8 @@ export default function inicio(ctx) {
   const has = table => !!q("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)
   // Al borrar una familia se va su costo: SQLite reusa el número y la próxima familia nueva lo heredaba.
   if (has('groups')) db.exec('CREATE TRIGGER IF NOT EXISTS costo_de_familia_borrada AFTER DELETE ON groups BEGIN DELETE FROM costo_familia WHERE group_id=OLD.id; END')
-  // Ventas que quedaron con el envío en $0 por una lectura fallida: se vuelven a leer.
-  q("UPDATE ventas_economia SET complete=0 WHERE complete=1 AND shipment<>'' AND (logistic='' OR (ship_list=0 AND ship_seller=0))").run()
+  // Ventas que quedaron con el envío en $0 por una lectura fallida, o sin su comisión: se vuelven a leer.
+  q("UPDATE ventas_economia SET complete=0 WHERE complete=1 AND (fee_pct=0 OR (shipment<>'' AND (logistic='' OR (ship_list=0 AND ship_seller=0))))").run()
   // Paños que trae una unidad de la familia: con eso, su costo sale del costo por paño.
   if (!q("SELECT 1 FROM pragma_table_info('costo_familia') WHERE name='pads'").get()) db.exec('ALTER TABLE costo_familia ADD COLUMN pads INTEGER NOT NULL DEFAULT 0')
   const padCost = () => Number(setting('costo_pano', 0))
