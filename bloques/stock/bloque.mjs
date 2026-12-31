@@ -575,7 +575,7 @@ export default function stock(ctx) {
     const days = q(`SELECT date(at/1000, 'unixepoch', '-3 hours') AS day, account, group_name,
       (SELECT group_concat(DISTINCT l.sku) FROM listings l WHERE l.group_id=sales.group_id AND l.factor=1 AND l.sku<>'') AS sku,
       SUM(CASE WHEN returned=0 THEN units ELSE 0 END) AS units, SUM(returned=0) AS sales, SUM(CASE WHEN returned=1 THEN units ELSE 0 END) AS back
-      FROM sales WHERE at >= ? GROUP BY 1, 2, 3, 4 ORDER BY 1 DESC, 3`).all(now() - 30 * 86400000).filter(mine)
+      FROM sales WHERE at >= ? GROUP BY 1, 2, 3, 4 ORDER BY 1 DESC, 3`).all(now() - (now() - 3 * 3600000) % 86400000 - 29 * 86400000).filter(mine) // días enteros de Argentina
     const last = q('SELECT * FROM sales WHERE account=? ORDER BY at DESC LIMIT 30').all(shown?.id ?? '')
     const form = (action, fields, button, extra = '') => `<form method="post" action="${action}" ${extra}>${fields}<button>${button}</button></form>`
     const hidden = (name, value) => `<input type="hidden" name="${name}" value="${esc(value)}">`

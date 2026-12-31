@@ -131,7 +131,10 @@ function fakeMercadoLibre() {
     if (url.pathname === '/advertising/advertisers') return state.ads ? json({ advertisers: [{ advertiser_id: 1, site_id: 'MLA' }] }) : json({}, 404)
     if (url.pathname === '/advertising/MLA/advertisers/1/product_ads/ads/search') return json({ results: [], metrics_summary: { cost: state.ads[url.searchParams.get('date_from')] ?? 0 } })
     if (url.pathname === '/billing/integration/monthly/periods') return json({ results: state.periods })
-    if (/^\/billing\/integration\/periods\/key\/[\d-]+\/group\/ML\/details$/.test(url.pathname)) return json({ results: state.accountDetails, total: state.accountDetails.length })
+    if (/^\/billing\/integration\/periods\/key\/[\d-]+\/group\/ML\/details$/.test(url.pathname)) {
+      const results = url.searchParams.get('document_type') === 'BILL' ? state.accountDetails : state.creditNotes ?? []
+      return json({ results, total: results.length })
+    }
     const order = /^\/orders\/(\d+)$/.exec(url.pathname)?.[1]
     if (order) return state.orders[order] ? json(state.orders[order]) : json({}, 404)
     // onSearch: una venta que entra justo después de que la ronda leyó las órdenes.
@@ -1079,7 +1082,7 @@ test('inicio: envíos Flex y drop-off, lo que deja Mercado Libre y la ganancia r
     ml.city = { 951: 'Lanús', 953: 'Villa Desconocida' }
     ml.costs = { 951: { gross_amount: 9980, senders: [{ user_id: 7, cost: 4491, save: 499, compensation: 0 }] }, 952: { gross_amount: 7490, senders: [{ user_id: 7, cost: 2500, compensation: 0 }] },
       953: { gross_amount: 3000, senders: [{ user_id: 7, cost: 0, compensation: 0 }] } }
-    const charge = (sub, amount) => ({ charge_info: { detail_sub_type: sub, detail_amount: amount, transaction_detail: sub === 'CVFV' ? 'Cargo por vender' : 'Costo por unidad vendida' }, discount_info: { discount_amount: 0 } })
+    const charge = (sub, amount) => ({ charge_info: { detail_sub_type: sub, detail_amount: amount, transaction_detail: sub === 'CVFV' ? 'Cargo por vender' : 'Costo por unidad vendida' }, discount_info: { charge_amount_without_discount: amount + 100, discount_amount: 100 } })
     ml.billing = [{ order_id: 501, details: [charge('CVFV', 12924.95), charge('CVFF', 13700)], payment_info: [{ tax_details: [{ original_amount: 79.16, refunded_amount: 0 }] }] },
       { order_id: 502, details: [charge('CVFV', 2612.15), charge('CVFF', 2740)] }]
     // Cargos de la cuenta en la facturación: publicidad $10.000, su anulación $2.000 y un cargo de una venta (ya contado en su orden).
@@ -1092,6 +1095,7 @@ test('inicio: envíos Flex y drop-off, lo que deja Mercado Libre y la ganancia r
     // Publicidad: el cargo del 1/11 es del 31/10; lo de ayer y hoy sin cobrar sale de las campañas, más IVA.
     ml.accountDetails.push({ ...detail(6, 'PADS', 7000), charge_info: { ...detail(6, 'PADS', 7000).charge_info, creation_date_time: '2026-11-01T05:40:00' } })
     ml.ads = { '2026-11-22': 1000, '2026-11-23': 200 }
+    ml.creditNotes = [{ ...detail(7, 'BESM', 533), charge_info: { ...detail(7, 'BESM', 533).charge_info, transaction_detail: 'Anulación del cargo por mantenimiento de Mi página' } }]
     await inicio.sync()
     await panel('/panel/inicio/envios', { cuenta: '7', desde: '2026-11-01', 'tarifa_CABA': '5.233', 'tarifa_GBA 1': '8.250', 'tarifa_GBA 2': '9.665', 'tarifa_GBA 3': '11.062' })
 
@@ -1103,11 +1107,11 @@ test('inicio: envíos Flex y drop-off, lo que deja Mercado Libre y la ganancia r
     let e = inicio.economics('7', november.from, november.to)
     assert.equal(e.revenue, 11498720)
     // Lo que deja Mercado Libre: comisiones, cargos fijos, retenciones, envío drop-off y el 10 % de la tarifa Flex, que Mercado Libre paga desde $33.000.
-    assert.equal(e.pocket, 11498720 - 1553710 - 1644000 - 7916 - (250000 - 49900) - 945200)
-    assert.deepEqual(e.cuenta.map(c => [c.name, c.value]), [['Publicidad Product Ads', 945200], ['Mantenimiento de Mi página', 0]], 'la anulación resta en el mismo renglón y el cargo de una venta no se cuenta dos veces')
+    assert.equal(e.pocket, 11498720 - 1553710 - 1644000 - 7916 - (250000 - 49900) - 945200 + 53300)
+    assert.deepEqual(e.cuenta.map(c => [c.name, c.value]), [['Publicidad Product Ads', 945200], ['Mantenimiento de Mi página', -53300]], 'la nota de crédito y la anulación resta en el mismo renglón y el cargo de una venta no se cuenta dos veces')
     assert.equal(e.carrierTotal, 825000, 'Lanús es GBA 1')
     assert.equal(e.cogs, 5 * 360000 + 2 * 360000)
-    assert.equal(e.real, e.pocket - 825000 - 2520000 - 3 * 181500 - 3000000)
+    assert.equal(e.real, e.pocket - 825000 - 2520000 - 3 * 181500 - 2330667, 'el gasto mensual cuenta los 23 días que pasaron, no los que faltan')
     assert.deepEqual([e.missingCost, e.missingZones.size, e.pending], [1, 1, 1])
     assert.equal(e.sales.find(s => s.order_id === '503').ship, 0, 'sin zona no se cuenta un costo a medias')
 
@@ -1174,11 +1178,28 @@ test('inicio: envíos Flex y drop-off, lo que deja Mercado Libre y la ganancia r
 
     // Paquetes: el costo de cada uno, contado el día que sale. 501 se vendió el viernes 20 a la noche y salió el lunes 23; 505 va en el
     // mismo paquete; 502 (del 23) todavía no salió y vence el 24 (feriado mediante, lo dice Mercado Libre); 503 no tiene costo cargado.
-    Object.assign(ml.orders, { 505: { ...order(505, 3000, 951, 'MLA1', 1), buyer: { id: 9, nickname: 'COMPRA9' } } })
+    Object.assign(ml.orders, { 505: { ...order(505, 3000, 951, 'MLA1', 1), buyer: { id: 9, nickname: 'COMPRA9' }, date_created: '2026-11-23T08:00:00-03:00' } })
     ml.search = [501, 502, 503, 504, 505]
     ml.sent = { 951: { status_history: { date_shipped: '2026-11-23T10:00:00-04:00' } },
       953: { status_history: { date_shipped: '2026-11-23T23:58:00-04:00' }, substatus_history: [{ substatus: 'dropped_off', date: '2026-11-21T10:00:00-04:00' }] } }
     ml.due = { 952: '2026-11-24T16:00:00-03:00' }
+    // Una venta sin su comisión todavía no está completa: Mercado Libre la informa después. Un reintegro parcial baja lo facturado.
+    ml.billing = [...ml.billing, { order_id: 503, details: [charge('CVFV', 3000)] }, { order_id: 505, details: [charge('CVFF', 500)] }]
+    Object.assign(ml.orders[502], { status: 'partially_refunded', payments: [{ transaction_amount_refunded: 831.2 }] })
+    await inicio.sync()
+    e = inicio.economics('7', november.from, november.to)
+    assert.deepEqual(e.sales.filter(s => !s.complete).map(s => s.order_id), ['505'])
+    assert.equal(e.sales.find(s => s.order_id === '502').total, 1500000)
+    delete ml.orders[502].payments; ml.orders[502].status = 'paid'
+    // Comparación: lo mismo del período anterior (el lunes hasta esta hora contra el lunes pasado hasta esta hora), con todas las ventas.
+    { const d = new DatabaseSync(join(dir, 'portal.db'))
+      const buy = d.prepare("INSERT INTO compras VALUES('7', ?, ?, '1', '', ?, 'paid', ?, '')")
+      buy.run('v1', 'v1', Date.parse('2026-11-16T09:00:00-03:00'), 1000000); buy.run('v2', 'v2', Date.parse('2026-11-16T20:00:00-03:00'), 9000000)
+      const semana = await (await panel('/panel/inicio?cuenta=7&periodo=semana')).text()
+      assert.match(semana, /<b>\$18\.000<\/b><span class="ini-cambio sube">▲ 80 %/)
+      d.exec("DELETE FROM compras WHERE order_id IN ('v1', 'v2')"); d.close() }
+    // Lo buscado en Envíos no achica los números de las otras pestañas.
+    assert.match(await (await panel('/panel/inicio?' + q + '&ver=ganancia&q=nada')).text(), /Facturado<\/td><td><b>\$117\.156</)
     await inicio.sync()
     const paquetes = async extra => (await (await panel('/panel/inicio?' + new URLSearchParams({ cuenta: '7', ver: 'paquetes', ...extra }))).text())
       .match(/<details class="ini-vuelven"[\s\S]*?<\/details>/g)?.map(x => x.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()) ?? []
@@ -1241,14 +1262,21 @@ test('inicio: envíos Flex y drop-off, lo que deja Mercado Libre y la ganancia r
     const embalaje = () => inicio.economics('7', november.from, november.to).custom.find(c => c.name === 'Embalaje').value
     assert.equal(embalaje(), 4 * 181500)
     await panel('/panel/inicio/costos', { ...gastos, hasta_1: '2026-11-22' })
-    assert.equal(embalaje(), 3 * 181500, 'la venta del 23 ya no lo paga')
+    assert.equal(embalaje(), 2 * 181500, 'las dos ventas del 23 ya no lo pagan')
     assert.match(await (await panel('/panel/inicio?cuenta=7&ver=costos')).text(), /name="hasta_1" value="2026-11-22"/)
     // Un gasto anual cuenta la parte de los días que se miran, y sólo en la cuenta que lo paga.
     const anual = (cuenta, dias) => inicio.economics(cuenta, november.from, november.from + dias * 86400000).custom.find(c => c.name === 'Servidor')?.value
     await panel('/panel/inicio/costos', { ...gastos, nombre_nuevo: 'Servidor', monto_nuevo: '3.650', cada_nuevo: 'anio', de_nuevo: '7' })
-    assert.equal(anual('7', 30), 30000)
+    assert.equal(anual('7', 10), 10000)
+    assert.equal(anual('7', 30), 23000, 'los días que faltan todavía no se gastaron')
     assert.equal(anual('8', 30), undefined)
     assert.match(await (await panel('/panel/inicio?cuenta=7&ver=costos')).text(), /<option value="7" selected>/)
+    // Un mes entero paga el gasto mensual justo, tenga 28, 30 o 31 días.
+    await panel('/panel/inicio/costos', { ...gastos, nombre_nuevo: 'Alquiler', monto_nuevo: '1.000', cada_nuevo: 'mes' })
+    for (const mover of [-1, -9]) {
+      const p = inicio.period(new URLSearchParams({ periodo: 'mes', mover }))
+      assert.equal(inicio.economics('7', p.from, p.to).custom.find(c => c.name === 'Alquiler').value, 100000)
+    }
   } finally {
     await service.close().catch(() => {})
     ml.server.close()

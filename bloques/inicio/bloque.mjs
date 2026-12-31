@@ -88,10 +88,12 @@ export default function inicio(ctx) {
   const background = queue()
   const ADS = 'Publicidad Product Ads'
   let progress = { done: 0, total: 0, running: false, at: 0 }
+  // Lo cobrado por la venta: un reintegro parcial la achica (la cancelada entera ni se cuenta).
+  const paid = o => cents(o.total_amount) - (o.status === 'partially_refunded' ? (o.payments ?? []).reduce((t, p) => t + cents(p.transaction_amount_refunded), 0) : 0)
   // Historial de compras por comprador (todas las ventas, no sólo las 60 días de la economía): un carrito (pack) es una compra.
   const saveBuy = (account, o) => q(`INSERT INTO compras VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(account, order_id) DO UPDATE SET status=excluded.status, total=excluded.total`)
     .run(account, String(o.id), String(o.pack_id ?? o.id), String(o.buyer?.id ?? ''), String(o.buyer?.nickname ?? ''), Date.parse(o.date_created), String(o.status),
-      cents(o.total_amount), String(o.shipping?.id ?? ''))
+      paid(o), String(o.shipping?.id ?? ''))
   async function syncAccount(account) {
     // La primera vez, todas las ventas que da Mercado Libre (los últimos 12 meses); desde ahí quedan guardadas.
     // ponytail: offset hasta 10.000 ventas; con más, partir la búsqueda por fechas.
@@ -110,7 +112,7 @@ export default function inicio(ctx) {
         const items = (o.order_items ?? []).map(l => ({ item: String(l.item?.id ?? ''), variation: String(l.item?.variation_id ?? ''), title: String(l.item?.title ?? ''), qty: Number(l.quantity) || 0, price: cents(l.unit_price) }))
         q(`INSERT INTO ventas_economia(account, order_id, at, status, total, units, items, shipment) VALUES(?,?,?,?,?,?,?,?)
           ON CONFLICT(account, order_id) DO UPDATE SET status=excluded.status, total=excluded.total, items=excluded.items, shipment=excluded.shipment`)
-          .run(account, String(o.id), Date.parse(o.date_created), String(o.status), cents(o.total_amount), items.reduce((t, l) => t + l.qty, 0), JSON.stringify(items), String(o.shipping?.id ?? ''))
+          .run(account, String(o.id), Date.parse(o.date_created), String(o.status), paid(o), items.reduce((t, l) => t + l.qty, 0), JSON.stringify(items), String(o.shipping?.id ?? ''))
         saveBuy(account, o)
       }
       if (offset + 50 >= (page?.paging?.total ?? 0)) break
@@ -128,7 +130,7 @@ export default function inicio(ctx) {
         let pctFee = 0, fixed = 0, other = 0, taxes = 0
         for (const d of b?.details ?? []) {
           const sub = String(d.charge_info?.detail_sub_type ?? '')
-          const amount = (sub.startsWith('B') ? -1 : 1) * (cents(d.charge_info?.detail_amount) - cents(d.discount_info?.discount_amount))
+          const amount = (sub.startsWith('B') ? -1 : 1) * cents(d.charge_info?.detail_amount) // ya trae aplicado su descuento
           if (sub === 'CVFV') pctFee += amount
           else if (sub === 'CVFF') fixed += amount
           else if (!/env[ií]o/i.test(String(d.charge_info?.transaction_detail ?? ''))) other += amount // el envío se toma de su recurso, sin contarlo dos veces
@@ -150,9 +152,11 @@ export default function inicio(ctx) {
           shipping = { logistic, list: free ? cents(seller.cost) + cents(seller.save) : cents(costs?.gross_amount), seller: flex ? 0 : cents(seller?.cost),
             comp: !flex ? 0 : free ? cents(seller.save) : cents(costs?.gross_amount), city: String(address.city?.name ?? ''), state: String(address.state?.name ?? '') }
         }
+        // Mercado Libre puede informar primero el cargo fijo y después la comisión: hasta que llegue (un día como mucho), falta el detalle.
+        const complete = b && (pctFee || now() - r.at > 86400000) ? 1 : 0
         q(`UPDATE ventas_economia SET logistic=?, city=?, state=?, ship_list=?, ship_seller=?, flex_comp=?, fee_pct=?, fee_fixed=?, fee_other=?, taxes=?,
           complete=?, checked=? WHERE account=? AND order_id=?`).run(shipping.logistic ?? '', shipping.city ?? '', shipping.state ?? '', shipping.list ?? 0, shipping.seller ?? 0,
-          shipping.comp ?? 0, pctFee, fixed, other, taxes, b ? 1 : 0, now(), account, r.order_id)
+          shipping.comp ?? 0, pctFee, fixed, other, taxes, complete, now(), account, r.order_id)
         progress.done++
       }
     }
@@ -179,9 +183,10 @@ export default function inicio(ctx) {
     // últimos períodos, una vez por hora (Mercado Libre a veces manda una página incompleta: la próxima lectura la completa). Los de cada venta ya llegan con su orden y su envío.
     if (now() - Number(setting('cargos_cuenta_' + account, 0)) > 3600000) {
       const periods = await ml(account, '/billing/integration/monthly/periods?group=ML&document_type=BILL&limit=2').catch(() => null)
-      for (const p of periods?.results ?? []) {
+      // Las notas de crédito devuelven cargos y no figuran en la factura.
+      for (const p of periods?.results ?? []) for (const type of ['BILL', 'CREDIT_NOTE']) {
         for (let offset = 0; ; offset += 1000) {
-          const page = await ml(account, `/billing/integration/periods/key/${p.key}/group/ML/details?document_type=BILL&limit=1000&offset=${offset}`).catch(() => null)
+          const page = await ml(account, `/billing/integration/periods/key/${p.key}/group/ML/details?document_type=${type}&limit=1000&offset=${offset}`).catch(() => null)
           for (const d of page?.results ?? []) {
             const c = d.charge_info ?? {}, sub = String(c.detail_sub_type ?? '')
             if (d.sales_info?.length || d.shipping_info?.shipping_id || !c.detail_id) continue
@@ -216,6 +221,8 @@ export default function inicio(ctx) {
   const every = () => { if (!stopped) timer = setTimeout(() => sync().then(every), 15 * 60000) }
 
   // ---- Cálculo de un período
+  // Meses transcurridos hasta el comienzo de un día: un mes entero es siempre 1, tenga 28 o 31 días.
+  const monthsAt = ms => { const [y, m, d] = ymdAR(ms).split('-').map(Number); return y * 12 + m + (d - 1) / new Date(Date.UTC(y, m, 0)).getUTCDate() }
   function economics(account, from, to, { search = '', kinds = ['flex', 'dropoff'] } = {}) {
     const words = norm(search).split(/\s+/).filter(Boolean)
     const rows = q("SELECT * FROM ventas_economia WHERE account=? AND at >= ? AND at < ? AND status IN ('paid','partially_refunded') ORDER BY at DESC").all(account, from, to)
@@ -264,9 +271,10 @@ export default function inicio(ctx) {
     const revenue = sum(sales, s => s.total)
     const trips = (list, kind) => list.filter(s => s.kind === kind && !s.shared).length
     const custom = q("SELECT * FROM costos WHERE active=1 AND account IN ('', ?)").all(account).map(c => {
-      const end = Math.min(to, c.until || to), list = sales.filter(s => s.at < end), days = Math.max(0, end - from) / 86400000
-      const value = { venta: c.amount * list.length, unidad: c.amount * sum(list, s => s.units), mes: Math.round(c.amount * (c.until ? days : Math.max(1, days)) / 30.4),
-        anio: Math.round(c.amount * (c.until ? days : Math.max(1, days)) / 365),
+      // Los gastos por mes y por año cuentan días enteros, hasta hoy: los que faltan todavía no se gastaron.
+      const until = Math.min(to, c.until || to), list = sales.filter(s => s.at < until), end = dayStart(Math.max(from, Math.min(until, now() + 1)) - 1) + D
+      const value = { venta: c.amount * list.length, unidad: c.amount * sum(list, s => s.units), mes: Math.round(c.amount * (monthsAt(end) - monthsAt(from))),
+        anio: Math.round(c.amount * (end - from) / D / 365),
         porcentaje: Math.round(sum(list, s => s.total) * c.amount / 10000), flex: c.amount * trips(list, 'flex'),
         dropoff: c.amount * trips(list, 'dropoff') }[c.per] ?? 0
       return { name: c.name, value }
@@ -441,7 +449,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
   }
 
   // Consulta directa a Mercado Libre con la cuenta conectada: sólo lectura y sólo reputación, horarios de despacho, ventas, envíos, reclamos, facturación y publicidad.
-  const READABLE = /^\/(users\/\d+(\/shipping\/schedule\/[a-z_]+)?|flex\/sites\/MLA\/users\/\d+\/(subscriptions|services\/\d+\/configurations\/(delivery-ranges|coverage\/zones))\/v1|orders\/(search|\d+)|shipments\/\d+(\/[a-z_]+)?|post-purchase\/v1\/claims\/(search|\d+(\/[a-z-]+)?)|billing\/integration\/(monthly\/periods|periods\/key\/[\d-]+\/(summary\/details|documents|group\/ML\/details))|advertising\/[\w\/]+)(\?[\w=&.:,%+-]*)?$/
+  const READABLE = /^\/(users\/\d+(\/shipping\/schedule\/[a-z_]+)?|flex\/sites\/MLA\/users\/\d+\/(subscriptions|services\/\d+\/configurations\/(delivery-ranges|coverage\/zones))\/v1|orders\/(search|\d+)|shipments\/\d+(\/[a-z_]+)?|post-purchase\/v1\/claims\/(search|\d+(\/[a-z-]+)?)|billing\/integration\/(monthly\/periods|periods\/key\/[\d-]+\/(summary\/details|documents|group\/ML\/details)|group\/ML\/order\/details)|advertising\/[\w\/]+)(\?[\w=&.:,%+-]*)?$/
 
   // ---- Formularios
   async function route({ method, path, form: f, params, account }) {
@@ -516,8 +524,7 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
     const view = ['envios', 'paquetes', 'ganancia', 'costos'].includes(params.get('ver')) ? params.get('ver') : 'resumen'
     const p = period(params)
     const kinds = ['flex', 'dropoff'].filter(k => params.get('log') ? params.getAll('log').includes(k) : true)
-    const e = economics(shown.id, p.from, p.to, { search: params.get('q') ?? '', kinds })
-    const before = economics(shown.id, p.from - (p.to - p.from), p.from)
+    const e = economics(shown.id, p.from, p.to, view === 'envios' ? { search: params.get('q') ?? '', kinds } : {})
     const keep = (extra = {}) => {
       const u = new URLSearchParams(params)
       for (const k of ['ok', 'error']) u.delete(k)
@@ -549,11 +556,17 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
     if (view === 'resumen') {
       // Lo de stock (familias, ventas descontadas) sólo si está el bloque de stock.
       const groups = has('groups') ? q('SELECT * FROM groups WHERE account=? ORDER BY name').all(shown.id) : []
-      const recent = has('sales') ? q('SELECT group_id, units, at, returned FROM sales WHERE account=? AND at >= ?').all(shown.id, dayStart(now()) - 14 * D) : []
+      const recent = has('sales') ? q('SELECT group_id, units, at, returned FROM sales WHERE account=? AND at >= ?').all(shown.id, now() - 14 * D) : []
       const coverage = groups.map(g => {
         const perDay = recent.filter(x => !x.returned && x.group_id === g.id).reduce((t, x) => t + x.units, 0) / 14
         return { ...g, days: perDay ? g.stock / perDay : null }
       })
+      // El período anterior, entero o hasta el mismo momento si éste no terminó. Sale del historial completo de compras: el detalle de
+      // cargos empieza más tarde y un mes a medias daba subas que no eran.
+      const prev = new URLSearchParams(params); prev.set('periodo', p.key); prev.set('mover', p.n - 1)
+      const start = period(prev).from
+      const before = q("SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS revenue FROM compras WHERE account=? AND at >= ? AND at < ? AND status IN ('paid','partially_refunded')")
+        .get(shown.id, start, p.end > now() ? Math.min(p.from, start + now() - p.from) : p.from)
       const chart = economics(shown.id, dayStart(now()) - 13 * D, now() + 1).sales
       const byDay = Array.from({ length: 14 }, (_, i) => { const d = dayStart(now()) - (13 - i) * D; return { d, v: chart.filter(s => s.at >= d && s.at < d + D).reduce((t, s) => t + s.total, 0) } })
       const top = Math.max(1, ...byDay.map(x => x.v))
@@ -568,12 +581,12 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
       ]
       return head + `
 <section class="ini-cifras" aria-label="Resumen de ${esc(p.label)}">
-  <div><span>Ventas</span><b>${e.sales.length}</b>${change(e.sales.length, before.sales.length)}</div>
+  <div><span>Ventas</span><b>${e.sales.length}</b>${change(e.sales.length, before.n)}</div>
   <div><span>Facturado</span><b>${money(e.revenue)}</b>${change(e.revenue, before.revenue)}</div>
   <div><span>Te deja Mercado Libre</span><b>${money(e.pocket)}</b><small>${pct(e.pocket, e.revenue)} de lo facturado</small></div>
   <div class="ini-real"><span>Ganancia real</span><b>${money(e.real)}</b><small>después de todos los gastos</small></div>
 </section>
-<p class="ini-nota">Comparado con el período anterior del mismo largo. ${esc(p.label[0].toUpperCase() + p.label.slice(1))}.</p>
+<p class="ini-nota">Comparado con el período anterior${p.end > now() ? ', hasta el mismo momento' : ''}. ${esc(p.label[0].toUpperCase() + p.label.slice(1))}.</p>
 <div class="ini-dos">
   <section class="ini-panel"><h2>Facturado por día</h2>
     <div class="ini-barras" role="img" aria-label="Facturado por día, últimos 14 días">${byDay.map(x => `<i style="--h:${(x.v / top).toFixed(3)}" title="${dayMonth.format(x.d)}: ${money(x.v)}"></i>`).join('')}</div>
@@ -607,7 +620,7 @@ ${returningSection(shown.id, params)}`
   <div class="ini-real"><span>Gastado en envíos</span><b>${money(total)}</b><small>${trips(list)} envío(s) · ${esc(p.label)}</small></div>
   <div><span>Flex</span><b>${money(flex.reduce((t, s) => t + s.ship, 0))}</b><small>${trips(flex)} envío(s)</small></div>
   <div><span>Drop-off</span><b>${money(drop.reduce((t, s) => t + s.ship, 0))}</b><small>${trips(drop)} envío(s)</small></div>
-  <div><span>Promedio por envío</span><b>${money(list.length ? total / trips(list) : 0)}</b><small>${pct(total, e.revenue)} de lo facturado</small></div>
+  <div><span>Promedio por envío</span><b>${money(list.length ? total / trips(list) : 0)}</b><small>${pct(total, list.reduce((t, s) => t + s.total, 0))} de lo facturado en esas ventas</small></div>
 </section>
 <section class="ini-panel"><h2>Por ${GROUPS[group]}</h2><div class="tabla"><table><tr><th>Período</th><th>Envíos</th><th>Cobra Mercado Libre</th><th>Cobra la logística</th><th>Paga Mercado Libre</th><th>Costo real</th></tr>
 ${[...groups].map(([k, g]) => `<tr><td>${esc(k)}</td><td>${g.n}</td><td>${money(g.ml)}</td><td>${money(g.carrier)}</td><td>${money(g.pays)}</td><td><b>${money(g.real)}</b></td></tr>`).join('') || '<tr><td colspan="6">Sin envíos en este período.</td></tr>'}</table></div></section>
@@ -634,12 +647,13 @@ ${list.slice(0, 300).map(s => `<tr><td>${esc(date(s.at))}</td><td>${esc(s.items[
         return [...m].sort((a, b) => b[1] - a[1])
       }
       const pending = units(list.filter(k => !k.out)), done = p.end <= dayStart(now()) && !pending
+      const priced = list.filter(k => k.cost).length
       const unknown = list.filter(k => k.items.some(i => i.packs === undefined)).length
       return head + `
 <section class="ini-cifras">
   <div class="ini-real"><span>Costo de los paquetes</span><b>${money(cost(list))}</b><small>${esc(p.label)}</small></div>
   <div><span>Productos ${done ? 'despachados' : 'a entregar'}</span><b>${units(list)}</b><small>en ${count(list.length)}${pending ? ` · ${pending} todavía sin salir` : ''}</small></div>
-  <div><span>Promedio por paquete</span><b>${money(list.length ? cost(list) / list.length : 0)}</b></div>
+  <div><span>Promedio por paquete</span><b>${money(priced ? cost(list) / priced : 0)}</b>${priced < list.length ? '<small>de los que tienen costo</small>' : ''}</div>
 </section>
 <form method="post" action="/panel/inicio/pano" class="ini-filtros">${['cuenta', 'periodo', 'mover', 'desde', 'hasta'].map(k => k === 'cuenta' ? hidden(k, shown.id) : params.get(k) ? hidden(k, params.get(k)) : '').join('')}
   <label>Costo por paño ($)${input('costo_pano', padCost(), '0')}</label><button formaction="/panel/inicio/pano">Guardar</button></form>
