@@ -18,5 +18,5 @@ El resumen del negocio y lo que realmente se gasta y se gana en Mercado Libre. C
   - **Ganancia real:** descuenta además el transporte, el costo de la mercadería y los gastos del negocio. No descuenta ocio ni inversiones.
 - **Costos:**
   - el costo por unidad de cada familia de stock (si está el bloque de stock);
-  - gastos por venta, por unidad, por mes (se reparten según los días del período), como porcentaje de lo vendido o por envío Flex o drop-off, con un último día opcional («Hasta») que deja lo anterior como estaba;
+  - gastos por venta, por unidad, por mes o por año (se reparten según los días del período), como porcentaje de lo vendido o por envío Flex o drop-off, con un último día opcional («Hasta») que deja lo anterior como estaba, y de la cuenta que lo paga («De»; «todas»: lo paga cada una);
   - las tarifas del transporte.

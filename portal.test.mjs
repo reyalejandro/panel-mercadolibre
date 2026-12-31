@@ -1243,6 +1243,12 @@ test('inicio: envíos Flex y drop-off, lo que deja Mercado Libre y la ganancia r
     await panel('/panel/inicio/costos', { ...gastos, hasta_1: '2026-11-22' })
     assert.equal(embalaje(), 3 * 181500, 'la venta del 23 ya no lo paga')
     assert.match(await (await panel('/panel/inicio?cuenta=7&ver=costos')).text(), /name="hasta_1" value="2026-11-22"/)
+    // Un gasto anual cuenta la parte de los días que se miran, y sólo en la cuenta que lo paga.
+    const anual = (cuenta, dias) => inicio.economics(cuenta, november.from, november.from + dias * 86400000).custom.find(c => c.name === 'Servidor')?.value
+    await panel('/panel/inicio/costos', { ...gastos, nombre_nuevo: 'Servidor', monto_nuevo: '3.650', cada_nuevo: 'anio', de_nuevo: '7' })
+    assert.equal(anual('7', 30), 30000)
+    assert.equal(anual('8', 30), undefined)
+    assert.match(await (await panel('/panel/inicio?cuenta=7&ver=costos')).text(), /<option value="7" selected>/)
   } finally {
     await service.close().catch(() => {})
     ml.server.close()

@@ -40,9 +40,11 @@ export default function inicio(ctx) {
 
   // Hasta cuándo cuenta cada gasto (0: sigue): dejar de pagarlo no cambia lo que ya pasó.
   if (!q("SELECT 1 FROM pragma_table_info('costos') WHERE name='until'").get()) db.exec('ALTER TABLE costos ADD COLUMN until INTEGER NOT NULL DEFAULT 0')
+  // De qué cuenta es el gasto (vacío: de todas).
+  if (!q("SELECT 1 FROM pragma_table_info('costos') WHERE name='account'").get()) db.exec("ALTER TABLE costos ADD COLUMN account TEXT NOT NULL DEFAULT ''")
 
   // Gastos editables. Se crean vacíos (en $0) la primera vez: cada vendedor carga los suyos.
-  const PER = { venta: 'por venta', unidad: 'por unidad', mes: 'por mes', porcentaje: '% de lo vendido', flex: 'por envío Flex', dropoff: 'por envío drop-off' }
+  const PER = { venta: 'por venta', unidad: 'por unidad', mes: 'por mes', anio: 'por año', porcentaje: '% de lo vendido', flex: 'por envío Flex', dropoff: 'por envío drop-off' }
   if (!q('SELECT 1 FROM costos').get()) {
     for (const [name, per] of [['Embalaje', 'venta'], ['Monotributo', 'mes'], ['Luz', 'mes'], ['Expensas', 'mes'], ['Ingresos Brutos', 'porcentaje']]) {
       q('INSERT INTO costos(name, per) VALUES(?,?)').run(name, per)
@@ -261,9 +263,10 @@ export default function inicio(ctx) {
     const sum = (list, f) => list.reduce((t, x) => t + f(x), 0)
     const revenue = sum(sales, s => s.total)
     const trips = (list, kind) => list.filter(s => s.kind === kind && !s.shared).length
-    const custom = q('SELECT * FROM costos WHERE active=1').all().map(c => {
+    const custom = q("SELECT * FROM costos WHERE active=1 AND account IN ('', ?)").all(account).map(c => {
       const end = Math.min(to, c.until || to), list = sales.filter(s => s.at < end), days = Math.max(0, end - from) / 86400000
       const value = { venta: c.amount * list.length, unidad: c.amount * sum(list, s => s.units), mes: Math.round(c.amount * (c.until ? days : Math.max(1, days)) / 30.4),
+        anio: Math.round(c.amount * (c.until ? days : Math.max(1, days)) / 365),
         porcentaje: Math.round(sum(list, s => s.total) * c.amount / 10000), flex: c.amount * trips(list, 'flex'),
         dropoff: c.amount * trips(list, 'dropoff') }[c.per] ?? 0
       return { name: c.name, value }
@@ -460,10 +463,10 @@ ${r.groups.map(([n, list], i) => `<details class="ini-vuelven" ${i ? '' : 'open'
             const name = String(f.get(`nombre_${c.id}`) ?? '').trim().slice(0, 60)
             if (!name) { q('DELETE FROM costos WHERE id=?').run(c.id); continue }
             const per = PER[f.get(`cada_${c.id}`)] ? f.get(`cada_${c.id}`) : 'mes'
-            q('UPDATE costos SET name=?, amount=?, per=?, active=?, until=? WHERE id=?').run(name, amountOf(f.get(`monto_${c.id}`)), per, f.get(`activo_${c.id}`) === 'on' ? 1 : 0, (dayOf(f.get(`hasta_${c.id}`)) + D) || 0, c.id)
+            q('UPDATE costos SET name=?, amount=?, per=?, active=?, until=?, account=? WHERE id=?').run(name, amountOf(f.get(`monto_${c.id}`)), per, f.get(`activo_${c.id}`) === 'on' ? 1 : 0, (dayOf(f.get(`hasta_${c.id}`)) + D) || 0, String(f.get(`de_${c.id}`) ?? ''), c.id)
           }
           const name = String(f.get('nombre_nuevo') ?? '').trim().slice(0, 60)
-          if (name) { const per = PER[f.get('cada_nuevo')] ? f.get('cada_nuevo') : 'mes'; q('INSERT INTO costos(name, amount, per) VALUES(?,?,?)').run(name, amountOf(f.get('monto_nuevo')), per) }
+          if (name) { const per = PER[f.get('cada_nuevo')] ? f.get('cada_nuevo') : 'mes'; q('INSERT INTO costos(name, amount, per, account) VALUES(?,?,?,?)').run(name, amountOf(f.get('monto_nuevo')), per, String(f.get('de_nuevo') ?? '')) }
           if (f.has('costo_pano')) savePadCost(amountOf(f.get('costo_pano')))
           for (const id of new Set([...f.keys()].map(k => /^(?:familia|panos)_(\d+)$/.exec(k)?.[1]).filter(Boolean).map(Number))) {
             const pads = Math.max(0, Math.min(1000, Math.floor(Number(f.get('panos_' + id)) || 0)))
@@ -685,19 +688,21 @@ ${e.missingCost || e.missingZones.size || e.pending ? `<p class="ini-nota aviso"
     // Costos: todo lo editable del cálculo.
     const families = has('groups') ? q('SELECT g.id, g.name, c.unit_cost, c.pads FROM groups g LEFT JOIN costo_familia c ON c.group_id=g.id WHERE g.account=? ORDER BY g.name').all(shown.id) : []
     const flex = tariffs().at(-1)
+    const owner = (id, account) => `<select name="de_${id}" aria-label="Cuenta que lo paga"><option value="">todas</option>${accounts().map(a => `<option value="${esc(a.id)}" ${String(a.id) === account ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>`
     const unknown = [...economics(shown.id, now() - 60 * D, now() + 1).missingZones.values()]
     return head + `
 <form method="post" action="/panel/inicio/costos">${hidden('cuenta', shown.id)}
 <section class="ini-panel"><h2>Costo de la mercadería</h2><p class="ini-nota">Lo que te cuesta una unidad de cada familia (el padre ×1). Un hijo ×4 cuenta cuatro unidades.</p>
 ${families.length ? `<label class="ini-pano">Costo por paño ($): cambia todas las familias que dicen cuántos paños traen${input('costo_pano', padCost(), '0')}</label><div class="tabla"><table><tr><th>Familia</th><th>Paños que trae</th><th>Costo por unidad</th></tr>${families.map(g => `<tr><td>${esc(g.name)}</td><td><input name="panos_${g.id}" type="number" min="1" max="1000" value="${g.pads || ''}" placeholder="—" aria-label="Paños que trae ${esc(g.name)}"></td><td>${g.pads ? `<b>${money(g.unit_cost)}</b>` : input('familia_' + g.id, g.unit_cost, 'sin cargar')}</td></tr>`).join('')}</table></div>` : '<p>Armá tus familias en Stock dinámico para cargar el costo de cada producto.</p>'}</section>
 <section class="ini-panel"><h2>Gastos del negocio</h2><p class="ini-nota">Se reparten en el período elegido. Un gasto mensual cuenta la parte de los días que mirás. Si dejás de pagarlo, poné el último día en «Hasta»: lo anterior no cambia. Dejá el nombre vacío para borrarlo.</p>
-<div class="tabla"><table><tr><th>Gasto</th><th>Monto</th><th>Cada</th><th>Hasta</th><th>Usar</th></tr>
+<div class="tabla"><table><tr><th>Gasto</th><th>Monto</th><th>Cada</th><th>De</th><th>Hasta</th><th>Usar</th></tr>
 ${q('SELECT * FROM costos ORDER BY id').all().map(c => `<tr><td><input name="nombre_${c.id}" value="${esc(c.name)}" maxlength="60"></td><td>${input('monto_' + c.id, c.amount, '0')}</td>
   <td><select name="cada_${c.id}">${Object.entries(PER).map(([k, v]) => `<option value="${k}" ${c.per === k ? 'selected' : ''}>${v}</option>`).join('')}</select></td>
+  <td>${owner(c.id, c.account)}</td>
   <td><input type="date" name="hasta_${c.id}" value="${c.until ? ymdAR(c.until - D) : ''}" aria-label="Último día de ${esc(c.name)}"></td>
   <td><label class="check"><input type="checkbox" name="activo_${c.id}" ${c.active ? 'checked' : ''}> sí</label></td></tr>`).join('')}
 <tr><td><input name="nombre_nuevo" placeholder="Nuevo gasto (por ejemplo, alquiler)" maxlength="60"></td><td>${input('monto_nuevo', 0, '0')}</td>
-  <td><select name="cada_nuevo">${Object.entries(PER).map(([k, v]) => `<option value="${k}" ${k === 'mes' ? 'selected' : ''}>${v}</option>`).join('')}</select></td><td></td><td></td></tr></table></div>
+  <td><select name="cada_nuevo">${Object.entries(PER).map(([k, v]) => `<option value="${k}" ${k === 'mes' ? 'selected' : ''}>${v}</option>`).join('')}</select></td><td>${owner('nuevo', '')}</td><td></td><td></td></tr></table></div>
 <button formaction="/panel/inicio/costos">Guardar costos</button></section></form>
 <form method="post" action="/panel/inicio/envios">${hidden('cuenta', shown.id)}
 <section class="ini-panel"><h2>Envíos Flex con Tornus</h2><p class="ini-nota">Si el producto sale menos de $33.000, Mercado Libre cubre el 100 % de su tarifa; desde $33.000, el 10 %. Lo que paga en cada envío se lee de Mercado Libre.</p>
